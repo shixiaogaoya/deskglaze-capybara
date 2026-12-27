@@ -372,6 +372,7 @@ const GLYPHS = {
   U: [5, 5, 5, 5, 7], P: [7, 5, 7, 4, 4], C: [7, 4, 4, 4, 7],
   R: [6, 5, 6, 5, 5], I: [7, 2, 2, 2, 7], T: [7, 2, 2, 2, 2],
   K: [5, 5, 6, 5, 5], O: [2, 5, 5, 5, 2], Z: [7, 1, 2, 4, 7],
+  S: [7, 4, 7, 1, 7], L: [4, 4, 4, 4, 7], A: [2, 5, 7, 5, 5], H: [5, 5, 7, 5, 5],
   '!': [2, 2, 2, 0, 2], '?': [7, 1, 2, 0, 2],
 };
 const snapPixel = v => Math.round(v / 2) * 2;
@@ -384,6 +385,7 @@ function pixelWord(draw, text, x, y, color) {
   for (let outline = 2; outline >= 0; outline -= 2) {
     for (let i = 0; i < text.length; i++) {
       const glyph = GLYPHS[text[i]];
+      if (!glyph) continue;
       for (let row = 0; row < 5; row++) {
         for (let col = 0; col < 3; col++) {
           if (!(glyph[row] & (4 >> col))) continue;
@@ -471,7 +473,7 @@ function spawnFx(kind, cx, cy, extra = {}) {
     anchorY = broken ? 0.26 : slam || !impact ? 0.83 : 0.5;
     dur = broken ? 0.72 : impact ? 0.56 : kind === 'wind' ? 0.24 : 0.72;
     const word = broken ? '1UP!' : slam ? '+100!' : kind === 'hit' ? any(['CRIT!', 'KO!'])
-      : kind === 'question' ? '?' : kind === 'zzz' ? 'ZZ' : '';
+      : kind === 'splash' ? 'SPLASH' : kind === 'question' ? (extra.glyph === '!' ? '!' : '?') : kind === 'zzz' ? 'ZZ' : '';
     const bits = [], n = broken ? 18 : impact ? 12 : kind === 'love' ? 3 : 6;
     for (let i = 0; i < n; i++) {
       const a = (i + 0.5) * (impact && !broken && !slam ? 2 : 1) * Math.PI / n;
@@ -641,15 +643,28 @@ function spawnFx(kind, cx, cy, extra = {}) {
     items = { angle: Math.atan2(-(extra.vy ?? 0), -(extra.vx ?? 1)) };
   } else if (kind === 'question') {
     w = 68; h = 74; dur = 0.72;
-    items = { glyph: any(['?', '!']) };
+    items = { glyph: extra.glyph ?? any(['?', '!']) };
   } else if (kind === 'crown_pop') {
     w = 116; h = 116; dur = 0.48;
+  } else if (kind === 'splash') {
+    w = 152; h = 96; dur = 0.45; anchorY = 0.78;
+    const dir = extra.dir || 0, n = style === 'minimal' ? 4 : 8, drops = [];
+    for (let i = 0; i < n; i++) {
+      const side = dir || (i % 2 ? 1 : -1);
+      drops.push({
+        vx: side * rand(45, 195) + rand(-35, 35),
+        vy: -rand(85, 205),
+        r: rand(2.3, style === 'comic' ? 4.8 : 4.1),
+        c: any(['#5AC8FA', '#9EE6FF', '#FFFFFF']),
+      });
+    }
+    items = { drops, ring: style !== 'minimal' };
   }
   const ox = clamp(style === 'pixel' ? snapPixel(cx - w / 2) : cx - w / 2, 0, Math.max(0, space.w - w));
   const oy = clamp(style === 'pixel' ? snapPixel(cy - h * anchorY) : cy - h * anchorY, 0, Math.max(0, space.h - h));
   let slot = FX_SLOTS.find(s => !fxBursts.some(b => b.slot === s));
   if (!slot) {
-    const transient = name => name === 'wind' || name === 'dust' || name === 'spark';
+    const transient = name => name === 'wind' || name === 'dust' || name === 'spark' || name === 'splash';
     const replace = fxBursts.findIndex(b => now - b.start >= b.dur || transient(b.kind));
     if (replace < 0 && transient(kind)) return;
     slot = fxBursts.splice(Math.max(0, replace), 1)[0].slot;
@@ -914,6 +929,20 @@ function stepFx() {
       const rise = t * 34, sz1 = 10 + t * 5, sz2 = 8 + t * 4;
       draw.push(`text ${n1(lx - 12 + Math.sin(t * 5) * 4)} ${n1(b.h - 24 - rise)} 24 20 ${n1(sz1)} c #FFFFFF Z`);
       if (t > 0.25) draw.push(`text ${n1(lx + 4 - Math.sin(t * 5) * 4)} ${n1(b.h - 14 - rise * 0.7)} 20 18 ${n1(sz2)} c #E3EDF8 z`);
+    } else if (b.kind === 'splash') {
+      if (items.ring && t < 0.55) {
+        const rt = t / 0.55, rx = 10 + ease(rt) * 44, ry = 4 + ease(rt) * 14;
+        const wave = arcPts(lx, ly + 6, rx, ry, 0.08, Math.PI - 0.08, 12);
+        if (b.style === 'comic') draw.push(`poly ${n1(Math.max(0.9, 3.6 * (1 - rt)))} #141418 ${wave}`);
+        draw.push(`poly ${n1(Math.max(0.6, 2.2 * (1 - rt)))} #8CE0FF ${wave}`);
+      }
+      for (const d of items.drops) {
+        const dx = lx + d.vx * el, dy = ly + d.vy * el + 340 * el * el, r = d.r * (0.35 + 0.65 * fade);
+        if (r < 0.9 || dx < -8 || dx > b.w + 8 || dy > b.h + 8) continue;
+        if (b.style === 'comic') draw.push(`circle ${n1(dx)} ${n1(dy)} ${n1(r + 1.1)} #141418`);
+        draw.push(`circle ${n1(dx)} ${n1(dy)} ${n1(r)} ${d.c}`,
+          `circle ${n1(dx - r * 0.28)} ${n1(dy - r * 0.3)} ${n1(r * 0.34)} #FFFFFF`);
+      }
     }
     if (draw.length) setLayer(b.slot, { x: b.x, y: b.y, w: b.w, h: b.h, hit: false, draw });
     else setLayer(b.slot, null);
@@ -977,7 +1006,7 @@ function spawnOrange(x, y, vx, vy, fromPeer = false) {
     x: sx, y: sy, rally: 0, lastPasser: null, juggles: 0, lastJuggleAt: 0,
     vx: vx ?? rand(-320, 320),
     vy: vy ?? rand(-140, 40),
-    rot: 0, rotBin: 0, born: now, groundedAt: null, kicks: 0, grab: null, last: now, drawn: false, move: {}, fromPeer: !!fromPeer,
+    rot: 0, rotBin: 0, born: now, groundedAt: null, kicks: 0, grab: null, last: now, drawn: false, move: {}, fromPeer: !!fromPeer, flicked: false,
   };
   toys.push(o);
   drawOrange(o, true);
@@ -1162,6 +1191,39 @@ function stepToys() {
     if (o.y + o.r >= ground && o.vy === 0) o.groundedAt ??= now;
     else o.groundedAt = null;
     if (Math.abs(o.vx) > 2 || Math.abs(o.vy) > 2 || o.y < 0) moving = true;
+    // 地面快速滚来的橘子：光头卡皮巴拉一鼻子挑回脑门；用户拨/甩来的橘子还能反脚足球盘带回弹
+    if (o.groundedAt != null && !o.receiver && Math.abs(o.vx) >= 165 && now - o.born > 0.06 && on('creative')) {
+      for (const p of pets) {
+        if (p.grab || p.mode !== 'rest' || p.act === 'sleep' || p.act === 'eat'
+            || (o.poppedBy === p && now - o.born < 0.45)
+            || Math.abs(o.y + o.r - p.y) > 10 || Math.abs(o.x - p.x) > p.half * 0.85 + o.r) continue;
+        if (!p.hasOrange && !p.stackRider) {
+          removeOrange(o);
+          p.restoreOrange();
+          p.squash(1.12, 0.88);
+          spawnFx('crown_pop', p.x, p.y - p.headH);
+          p.say(L('一鼻子挑上头顶！', 'Snout-flipped onto my head!'), 1.4);
+          p.next = 0;
+          break;
+        }
+        if (o.flicked && playfulPhysics() && !p.stackHost && !p.stackRider && p.chaseToy !== o && o.kicks < 2) {
+          o.kicks++;
+          if (o.kicks >= 2) o.flicked = false;
+          const dir = o.x >= p.x ? 1 : -1;
+          o.vx = dir * clamp(Math.abs(o.vx) * 0.82, 230, 480);
+          o.vy = -rand(210, 310);
+          o.groundedAt = null;
+          p.face = dir;
+          p.squash(1.1, 0.9);
+          p.play(['glad', 0.75], ['idle', 1]);
+          spawnFx('spark', o.x, o.y, { dir });
+          p.say(L('看我足球盘带！', 'Soccer boop!'), 1.2);
+          p.next = 0; moving = true;
+          break;
+        }
+      }
+      if (!toys.includes(o)) continue;
+    }
     // 接力传球有指定接收者。其它飞行橘子每帧只允许一只宠物触球。
     if (o.groundedAt != null || o.receiver || Math.hypot(o.vx, o.vy) <= 140 || now - o.born <= 0.04 || now - o.lastJuggleAt <= 0.16) continue;
     for (const p of pets) {
@@ -1177,6 +1239,22 @@ function stepToys() {
         spawnFx('crown_pop', head.x, head.y);
         p.say(L('稳稳接住！', 'Clean catch!'), 1.4);
         p.next = 0;
+        break;
+      }
+      if (on('creative') && p.stackHost && p.hasOrange && p.extraOranges < 2 && o.vy > 60) {
+        removeOrange(o);
+        p.extraOranges++;
+        p.crownSettleAt = now + 0.85;
+        p.squash(1.12, 0.88);
+        const tower = p.stackRoot().tower();
+        for (let k = 0; k < tower.length; k++) {
+          const m = tower[tower.length - 1 - k];
+          m.waveAt = now + k * 0.05;
+          m.waveStrength = 0.12 * Math.pow(0.84, k);
+          m.next = 0;
+        }
+        spawnFx('crown_pop', head.x, head.y - p.extraOranges * 18 * p.k);
+        p.say(L('塔尖稳接橘子皇冠！', 'Tower spire orange crown!'), 1.5);
         break;
       }
       if (playfulPhysics() && !p.stackHost && !p.onWall && o.vy > 110 && o.juggles < 2 && toys.length <= 2) {
@@ -1221,11 +1299,21 @@ function stepToys() {
 
 function toyMouseEvent(o, e) {
   if (e.type === 'cancel') { o.grab = null; endLure(o); return; }
+  if (e.type === 'wheel') {
+    if (!on('creative') || o.grab) return;
+    const dir = (Number(e.delta) || 1) > 0 ? 1 : -1;
+    o.vx = clamp(o.vx + dir * 360, -980, 980);
+    o.vy = Math.min(o.vy, -240);
+    o.groundedAt = null; o.born = now; o.flicked = true;
+    spawnFx('spark', o.x, o.y + o.r * 0.5, { dir: -dir });
+    assignOranges(false);
+    return;
+  }
   if (e.button !== 0 && e.type !== 'move') return;
   if (e.type === 'down') {
     o.grab = { x: e.x, y: e.y, holdStart: now, stillSince: now, stillPos: { x: o.x, y: o.y }, crew: [],
       path: [{ x: e.x, y: e.y, t: now }] };
-    o.born = now; o.groundedAt = null; o.vx = o.vy = o.rally = 0; o.lastPasser = o.receiver = null;
+    o.born = now; o.groundedAt = null; o.vx = o.vy = o.rally = 0; o.lastPasser = o.receiver = null; o.flicked = false;
     for (const p of pets) if (p.chaseToy === o) { p.chaseToy = null; p.then = null; }
   }
   if (e.type === 'move' && o.grab) {
@@ -1241,10 +1329,12 @@ function toyMouseEvent(o, e) {
     const tv = throwVel(o.grab.path, e.x, e.y, 0.34, 1750);
     o.x = e.x; o.y = e.y; o.grab = null; o.born = now;
     endLure(o);
-    if (on('creative') && Math.hypot(tv.vx, tv.vy) < 360 && wearOrange(o)) return;
-    if (Math.hypot(tv.vx, tv.vy) > 40) {
+    const spd = Math.hypot(tv.vx, tv.vy);
+    if (on('creative') && spd < 360 && wearOrange(o)) return;
+    if (spd > 40) {
       o.vx = tv.vx;
       o.vy = tv.vy;
+      o.flicked = spd >= 280;
     } else {
       // 轻点一下橘子：往上弹一跳并吸引空闲卡皮巴拉来追
       o.vx = rand(-320, 320); o.vy = -520;
@@ -1268,6 +1358,7 @@ let space = null, now = time(), pets = [], picked = null, fed = desk.storage.get
 const canPeer = typeof desk.send === 'function';
 let paperPlaneOnline = false, paperPlaneSeenAt = 0, planeDropTipAt = 0, planeLandTipAt = 0, planeBonkTipAt = 0;
 let planeGustTipAt = 0, planeRingTipAt = 0, planeBallReturnAt = 0;
+let planeFrogTipAt = 0, planeSquashTipAt = 0, planeSplashTipAt = 0, planeOrigamiTipAt = 0;
 let windGustDir = 1, windGustStart = 0, windGustUntil = 0;
 let planeFan = null;
 let lastAirdropCallAt = 0, lastTowerBeaconAt = 0;
@@ -2279,6 +2370,16 @@ class Pet {
           return this.walk(x, false, () => this.play(['sit', 5]), true);
         }
       }
+      if (on('creative') && up.stackRider && Math.random() < 0.16) {
+        const tower = this.tower(), top = tower[tower.length - 1];
+        for (let i = 0; i < tower.length; i++) {
+          tower[i].waveAt = now + i * 0.065;
+          tower[i].waveStrength = 0.14 * Math.pow(0.86, i);
+          tower[i].next = 0;
+        }
+        spawnFx('love', top.x, top.y - top.headH, { combo: 4 });
+        top.say(any([L('叠高高合唱团 ♪', 'Capy tower choir ♪'), L('稳如泰山～', 'Rock solid tower~')]));
+      }
       return this.play(['sit', rand(4, 8)]);
     }
     if (syncPlaneAlive() && !this.hasOrange && !toys.length && on('creative') && Math.random() < 0.3
@@ -2381,7 +2482,13 @@ class Pet {
       return this.go(any(others.filter(o => o.at === kind)));
     }
     if (r < 0.62 && pals.length) return this.visit(any(pals));
-    if (r < 0.72) return this.play(['shake'], ['idle', 1]);
+    if (r < 0.72) {
+      if (creative && Math.random() < 0.35) {
+        spawnFx('splash', this.x, this.y - this.headH * 0.45, { dir: this.face });
+        this.say(any([L('刚泡完温泉抖抖水～', 'Fresh out of the hot spring~'), L('抖抖毛，神清气爽！', 'Fluffy & refreshed!')]), 1.5);
+      }
+      return this.play(['shake'], ['idle', 1]);
+    }
     if (r < 0.86) return this.sit(rand(4, 10));
     if (r < 0.93) return this.nap(rand(12, 28));
     if (r < 0.97) this.say(timeLine());
@@ -2404,10 +2511,29 @@ class Pet {
     this.meet = null;
     if (o && o.mode === 'rest' && !o.grab && !inFormation(o) && !o.stackRider && o.act !== 'sleep' && Math.abs(o.y - this.y) < 2 && Math.abs(o.x - this.x) < (o.half + this.half) * 1.5) {
       this.face = o.x < this.x ? -1 : 1; o.face = -this.face; o.then = null;
+      if (on('creative') && !this.stackRider && ((this.extraOranges > 0 && !o.hasOrange) || (o.extraOranges > 0 && !this.hasOrange))) {
+        const donor = this.extraOranges > 0 ? this : o, receiver = donor === this ? o : this;
+        donor.extraOranges--;
+        receiver.restoreOrange();
+        const rh = receiver.headPos();
+        spawnFx('crown_pop', rh.x, rh.y);
+        spawnFx('love', donor.x, donor.y - donor.headH, { combo: 4 });
+        this.play(...plan, ['glad', 1.5], ['idle', 1]); o.play(['glad', 1.5], ['idle', 1]); o.next = 0;
+        donor.say(L('分你一颗橘子！', 'Have one of my oranges!'), 1.8);
+        receiver.say(L('太仗义啦 ♥', 'Best buddy ever ♥'), 1.8);
+        return;
+      }
       if (on('creative') && !this.stackRider && !toys.length && Math.random() < 0.18) {
         const duration = rand(12, 24);
         this.nap(duration); o.nap(duration); o.next = 0;
         return;
+      }
+      if (on('creative') && Math.random() < 0.28) {
+        this.squash(1.12, 0.89); o.squash(1.12, 0.89);
+        spawnFx('love', (this.x + o.x) / 2, this.y - Math.min(this.headH, o.headH) * 0.65, { combo: 4 });
+        this.play(...plan, ['sitting', 0.22], ['glad', 1.4], ['idle', 1]);
+        o.play(['sitting', 0.22], ['glad', 1.4], ['idle', 1]); o.next = 0;
+        return this.say(any([L('啵！鼻子贴贴 ♥', 'Boop! Nose tap ♥'), L('击掌～今天也稳稳的！', 'High-paw! Stay chill!')]), 1.7);
       }
       this.play(...plan, ['glad', 1.6], ['idle', 1]); o.play(['glad', 1.6], ['idle', 1]);
       return this.say(any([L('你好呀', 'Hi there'), L('一起玩', "Let's play"), L('贴贴', 'Hug')]), 1.6);
@@ -3483,6 +3609,24 @@ class Pet {
         break;
       }
     }
+    if (!g.carryTower && on('creative') && Math.abs(g.vxSmooth) >= 120 && Math.abs(g.vxSmooth) <= 980 && now >= (g.nextHiFiveAt ?? 0)) {
+      for (let i = 0; i < pets.length; i++) {
+        const buddy = pets[i];
+        if (buddy === this || buddy.grab || buddy.act === 'sleep' || (buddy.mode !== 'rest' && buddy.mode !== 'stack')) continue;
+        if (Math.abs(buddy.x - this.x) >= (this.half + buddy.half) * 0.72
+            || Math.abs((buddy.y - buddy.headH * 0.65) - (this.y - this.headH * 0.35)) >= (this.headH + buddy.headH) * 0.38) continue;
+        g.nextHiFiveAt = now + 1.4;
+        this.squash(1.08, 0.93); buddy.squash(1.08, 0.93); buddy.next = 0;
+        if (buddy.mode === 'rest' && !buddy.stackRider && !buddy.then && !inFormation(buddy)) {
+          buddy.face = this.x >= buddy.x ? 1 : -1;
+          buddy.play(['glad', 0.9], ['idle', 1]);
+        }
+        spawnFx('love', (this.x + buddy.x) * 0.5, buddy.y - buddy.headH * 0.75, { combo: 3 });
+        buddy.say(L('空中击掌！', 'Mid-air high-paw!'), 1.2);
+        this.say(L('芜湖～借过！', 'Wheee~ high five!'), 1.1);
+        break;
+      }
+    }
   }
   cursorGesture(e) {
     const prev = this.nearSample;
@@ -4388,6 +4532,158 @@ function returnPlaneBall(x, y) {
   loop();
 }
 
+function planeFree(p) {
+  return !p.removed && !p.grab && p.mode !== 'held' && p.mode !== 'gone'
+    && !p.stackHost && !p.stackRider && !p.catchTarget && !p.lureToy && !inFormation(p)
+    && (p.mode === 'rest' || p.mode === 'walk') && p.act !== 'sleep' && p.act !== 'eat' && !p.rollUntil;
+}
+
+function planeFrogLeap(data) {
+  const x = Number(data.x), y = Number(data.y);
+  if (!Number.isFinite(x)) return;
+  const candidates = pets.filter(p =>
+    planeAudience(p) && !p.stackHost && !p.stackRider && p.here
+    && Math.abs(p.x - x) < 260 && (!Number.isFinite(y) || Math.abs(p.y - y) < 200)
+    && p.y - p.headH - 40 >= barBottom(space) + 8,
+  );
+  if (!candidates.length) return;
+  candidates.sort((a, b) => (a.name === data.name ? -1 : b.name === data.name ? 1 : Math.abs(a.x - x) - Math.abs(b.x - x)));
+  const p = candidates[0];
+  if (now >= planeFrogTipAt && Math.random() < 0.42) {
+    planeFrogTipAt = now + 3.6;
+    const dir = Math.sign(Number(data.vx)) || (Number(data.face) === -1 ? -1 : 1) || (x >= p.x ? 1 : -1);
+    const toX = clamp(p.x + dir * rand(22, 48), p.here.l, p.here.r);
+    p.face = dir;
+    p.trip = { from: { x: p.x, y: p.y }, to: { x: toX, y: p.y }, h: Math.min(34, p.headH * 0.42), p: p.here, k: p.k, t: now, dur: 0.38 };
+    Object.assign(p, { mode: 'hop', act: 'hop', since: now, back: false, plan: [], chaseToy: null, next: 0 });
+    p.squash(0.92, 1.1);
+    spawnFx('dust', p.x, p.y - 4, { dir: -dir });
+    p.say(any([L('呱？我也跟着蹦一下！', 'Ribbit? Hop hop!'), L('学小青蛙跳一跳～', 'Hopping like the frog~')]), 1.5);
+    loop();
+    return;
+  }
+  p.face = x >= p.x ? 1 : -1;
+  p.next = 0;
+  loop();
+}
+
+function planeOrigamiAct(data) {
+  const act = typeof data.act === 'string' ? data.act : '';
+  const x = Number(data.x), y = Number(data.y);
+  if (act === 'frog_squashed') {
+    if (now < planeSquashTipAt) return;
+    const p = planeTarget(data.name, x, y);
+    if (!p || p.grab || p.mode === 'held') return;
+    planeSquashTipAt = now + 2.4;
+    p.squash(0.93, 1.08);
+    spawnFx('question', p.x, p.y - p.headH - 8, { glyph: '!' });
+    spawnFx('sweat', p.x + p.face * p.half * 0.55, p.y - p.headH * 0.75, { dir: p.face });
+    if (planeFree(p)) {
+      p.then = p.chaseToy = p.meet = null;
+      if (Number.isFinite(x)) p.face = x >= p.x ? 1 : -1;
+      p.play(['crouch', 0.24], ['look', 0.85], ['idle', 1]);
+    }
+    const line = data.form === 'frog'
+      ? any([L('哎呀踩扁小青蛙啦！', 'Oops squashed the frog!'), L('对不起我太重啦…', 'Sorry, too chubby...')])
+      : data.form === 'boat'
+        ? L('哎呀踩扁小纸船啦！', 'Oops flattened the paper boat!')
+        : L('哎呀踩扁啦！', 'Oops stepped on it!');
+    p.say(line, 1.6);
+    p.next = 0;
+    loop();
+    return;
+  }
+  if (act === 'boat_splash') {
+    if (now < planeSplashTipAt || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    const near = pets
+      .filter(p => !p.removed && !p.grab && p.mode !== 'gone' && p.mode !== 'held'
+        && Math.hypot(p.x - x, (p.y - p.headH * 0.35) - y) <= 180)
+      .sort((a, b) => Math.hypot(a.x - x, a.y - y) - Math.hypot(b.x - x, b.y - y))
+      .slice(0, 2);
+    if (!near.length) return;
+    planeSplashTipAt = now + 3.2;
+    const first = near[0];
+    spawnFx('splash', (first.x + x) * 0.5, first.y - 8, { dir: Number(data.dir) || first.face });
+    for (const p of near) {
+      p.squash(1.09, 0.92);
+      if (planeFree(p)) {
+        p.then = p.chaseToy = null;
+        p.face = x >= p.x ? 1 : -1;
+        p.play(['shake', 0.6], ['glad', 1.0], ['idle', 1]);
+      }
+      p.next = 0;
+    }
+    first.say(any([L('噗通！好凉快的水花～', 'Splash! Cool water~'), L('抖抖毛，水花溅到啦～', 'Shaking off the splash~')]), 1.6);
+    loop();
+    return;
+  }
+  if (now < planeOrigamiTipAt) return;
+  if (act === 'rocket_launch') {
+    const near = pets
+      .filter(p => !p.removed && !p.grab && p.mode !== 'gone' && p.mode !== 'held'
+        && (!Number.isFinite(x) || Math.hypot(p.x - x, p.y - (Number.isFinite(y) ? y : p.y)) <= 260))
+      .sort((a, b) => (Number.isFinite(x) ? Math.abs(a.x - x) - Math.abs(b.x - x) : 0))
+      .slice(0, 2);
+    if (!near.length) return;
+    planeOrigamiTipAt = now + 3.8;
+    for (const p of near) {
+      spawnFx('crown_pop', p.x, p.y - p.headH);
+      if (planeFree(p)) {
+        if (Number.isFinite(x)) p.face = x >= p.x ? 1 : -1;
+        p.play(['look', 1.15], ['glad', 1.0], ['idle', 1]);
+      }
+      p.next = 0;
+    }
+    near[0].say(any([L('哇——纸火箭升空啦！', 'Whoa—paper rocket liftoff!'), L('飞向太空咯！', 'Blast off to space!')]), 1.7);
+    loop();
+    return;
+  }
+  const p = planeTarget(data.name, x, y);
+  if (!p || p.grab || p.mode === 'held') return;
+  if (act === 'crab_snip') {
+    planeOrigamiTipAt = now + 3.2;
+    p.squash(1.07, 0.94);
+    spawnFx('spark', Number.isFinite(x) ? (p.x + x) * 0.5 : p.x, p.y - p.headH * 0.45, { dir: p.face });
+    if (planeFree(p)) {
+      if (Number.isFinite(x)) p.face = x >= p.x ? 1 : -1;
+      p.play(['sitting', 0.25], ['glad', 0.95], ['idle', 1]);
+    }
+    p.say(any([L('小螃蟹别夹我鼻子～', 'Careful with those claws~'), L('咔嚓咔嚓，你好呀！', 'Snip-snip, hello!')]), 1.6);
+  } else if (act === 'crab_dodge') {
+    planeOrigamiTipAt = now + 3.0;
+    p.squash(0.95, 1.05);
+    spawnFx('question', p.x, p.y - p.headH - 8, { glyph: '?' });
+    if (planeFree(p)) {
+      if (Number.isFinite(x)) p.face = x >= p.x ? 1 : -1;
+      p.play(['look', 0.9], ['idle', 1]);
+    }
+    p.say(L('横着跑得好快呀！', 'Scuttling so fast!'), 1.5);
+  } else if (act === 'shuriken_spin') {
+    planeOrigamiTipAt = now + 2.6;
+    p.squash(1.13, 0.88);
+    spawnFx('wind', p.x, p.y - p.headH * 0.65, { vx: (Number.isFinite(x) && x < p.x ? 1 : -1) * 520, vy: -80 });
+    if (planeFree(p)) p.play(['crouch', 0.3], ['look', 0.85], ['idle', 1]);
+    p.say(any([L('好险！飞镖急刹停住啦！', 'Whoa! Shuriken stopped inches away!'), L('耳边一阵旋风！', 'Whirlwind past my ear!')]), 1.6);
+  } else if (act === 'crane_bless') {
+    planeOrigamiTipAt = now + 4.5;
+    p.squash(1.06, 0.95);
+    const h = p.headPos();
+    spawnFx('love', h.x, h.y, { combo: 4 });
+    let regrew = false;
+    if (!p.hasOrange && !p.stackRider) {
+      p.restoreOrange();
+      spawnFx('crown_pop', h.x, h.y);
+      regrew = true;
+    }
+    if (planeFree(p)) p.play(['glad', 1.1], ['sit', 4.5]);
+    p.say(regrew
+      ? L('千纸鹤帮我变回橘子啦 ♥', 'Paper crane blessed my orange back ♥')
+      : any([L('谢谢千纸鹤的祝福 ♥', 'Thanks for the crane blessing ♥'), L('心平气和，好运连连～', 'Peaceful vibes & good luck~')]), 1.9);
+  } else return;
+  p.next = 0;
+  loop();
+}
+
 function receivePlane({ from, data }) {
   if (!canPeer || from !== 'paper-plane' || !data || typeof data !== 'object') return;
   now = time();
@@ -4406,6 +4702,11 @@ function receivePlane({ from, data }) {
     return;
   }
   if (!space || space.full) return;
+  if (data.t === 'frog_leap' || data.t === 'origami_act') {
+    if (space.saver || space.idle) return;
+    if (data.t === 'frog_leap') return planeFrogLeap(data);
+    return planeOrigamiAct(data);
+  }
   if (data.t === 'wind_gust' || data.t === 'ring_bullseye' || data.t === 'ball_bounce') {
     if (space.saver || space.idle) return;
     if (data.t === 'wind_gust') return planeGust(Number(data.dir));
