@@ -31,19 +31,152 @@ const SEATS = {
   look: STANDING, shake: STANDING, glad: [86.5, 5], eat: [80.5, 10],
   sleep: [74.5, 8], lie: [79, 8], front: [84, 0], sitting: [86, 5], held: [94, 0], cling: [94, 0],
 };
+const lastLineIdx = new Map();
+function pickLine(key, list) {
+  if (!list.length) return '';
+  if (list.length === 1) return list[0];
+  let idx = Math.floor(Math.random() * list.length);
+  if (idx === lastLineIdx.get(key)) idx = (idx + 1) % list.length;
+  lastLineIdx.set(key, idx);
+  return list[idx];
+}
+const flatSurface = at => at === 'floor' || at === 'dock' || at === 'win';
+const stackSurface = at => flatSurface(at) || at === 'bar' || at === 'wall';
+const isBarHangRoot = root => !!root && ((root.at === 'bar' && !space?.bar?.low)
+  || (root.mode === 'held' && !!root.grab?.carryTower && root.grab.carryZone === 'bar' && !space?.bar?.low));
+const isWallRoot = root => !!root && (root.at === 'wall'
+  || (root.mode === 'held' && !!root.grab?.carryTower && root.grab.carryZone === 'wall'));
+const hangScale = p => clamp(p.fullK * 0.68, 0.34, 0.72);
+
 function stackSeat(host, rider, seat = {}) {
+  const root = host.stackRoot();
+  if (isWallRoot(root)) {
+    const dir = root.wallDir || host.wallDir || -1;
+    const [seatH, hostDx] = SEATS[host.act] ?? SEATS.sitting;
+    const rk = rider.mode === 'stack' ? rider.k : rider.fullK;
+    seat.x = host.x - dir * seatH * host.k;
+    seat.y = host.y - hostDx * host.k - 6 * rk;
+    return seat;
+  }
+  if (isBarHangRoot(root)) {
+    const rk = rider.mode === 'stack' ? rider.k : hangScale(rider);
+    seat.x = host.x;
+    seat.y = host.y + (host === root ? 92 : 88) * rk;
+    return seat;
+  }
   const [seatH, hostDx] = SEATS[host.act] ?? SEATS.sitting;
   seat.x = host.x + host.face * hostDx * host.k + rider.face * 6 * rider.k;
   seat.y = host.y - seatH * host.k;
   return seat;
 }
 // 以落稳后的坐姿预留整段高度，塔尖还要留出皇冠的位置。
-function fitsTowerAt(order, seatY) {
+function fitsTowerAt(order, seatY, zone = 'floor') {
+  if (zone === 'wall') {
+    let span = 0;
+    for (let i = 0; i < order.length; i++) span += (i < order.length - 1 ? SEATS.sit[0] : CELL.bh + order[i].extraOranges * 20) * order[i].fullK;
+    const maxHalf = Math.max(...order.map(p => (CELL.bw * p.fullK) / 2));
+    return span <= space.w * 0.82 && seatY >= barBottom(space) + maxHalf + 8 && seatY <= floorY(space) - maxHalf - 8;
+  }
+  if (zone === 'bar' && !space?.bar?.low) {
+    let botY = seatY;
+    for (let i = 1; i < order.length; i++) botY += (i === 1 ? 92 : 88) * hangScale(order[i]);
+    return botY + 12 <= floorY(space) - 24;
+  }
   for (let i = 0; i < order.length - 1; i++) seatY -= SEATS.sit[0] * order[i].fullK;
   const top = order[order.length - 1];
-  return seatY - (CELL.bh + top.extraOranges * 20) * top.fullK >= barBottom(space) + 8;
+  return seatY - (CELL.bh + top.extraOranges * 20) * top.fullK >= (zone === 'bar' ? 4 : barBottom(space) + 8);
 }
-const stackSurface = at => at === 'floor' || at === 'dock' || at === 'win';
+
+/** 计算罗汉塔的物理不稳定度：层数越多 + 上大下小头重脚轻越明显，抖动越强且更容易从薄弱层散架 */
+function towerMetrics(root) {
+  if (!root) return { n: 0, countScore: 0, topHeavyScore: 0, instability: 0, buckleHost: null };
+  const tower = root.tower(), n = tower.length;
+  if (n < 2) return { n, countScore: 0, topHeavyScore: 0, instability: 0, buckleHost: null };
+  const countScore = n === 2 ? 0 : n === 3 ? 0.24 : n === 4 ? 0.52 : 0.88;
+  let topHeavyScore = 0;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      if (tower[j].fullK > tower[i].fullK * 1.03) {
+        topHeavyScore += ((tower[j].fullK - tower[i].fullK) / tower[i].fullK) * (0.95 + 0.34 * (j - i));
+      }
+    }
+  }
+  let buckleHost = root, bestOver = -1;
+  for (let i = 0; i < n - 1; i++) {
+    let loadAbove = 0;
+    for (let j = i + 1; j < n; j++) loadAbove += tower[j].fullK;
+    const inverted = tower[i + 1].fullK > tower[i].fullK * 1.03;
+    const ratio = (loadAbove / Math.max(0.24, tower[i].fullK)) + (inverted ? 1.5 : 0);
+    if (ratio > bestOver) { bestOver = ratio; buckleHost = tower[i]; }
+  }
+  return { n, countScore, topHeavyScore, instability: countScore + topHeavyScore, buckleHost };
+}
+
+function scheduleTowerCollapse(root) {
+  if (!root || root.stackHost) return;
+  const tower = root.tower(), n = tower.length;
+  if (n < 2 || !playfulPhysics() || isBarHangRoot(root) || root.at === 'bar') {
+    root.collapseAt = 0;
+    root.collapseWarned = false;
+    root.collapseDir = 0;
+    return;
+  }
+  const { topHeavyScore, instability } = towerMetrics(root);
+  const allManual = tower.slice(1).every(p => p.manualStack);
+  const unstable = allManual
+    ? (n >= 5 || (n >= 3 && topHeavyScore >= 0.55) || (n === 2 && topHeavyScore >= 0.55 && phys() !== PHYS.soft))
+    : (instability >= 0.46);
+  if (!unstable) {
+    root.collapseAt = 0;
+    root.collapseWarned = false;
+    root.collapseDir = 0;
+    return;
+  }
+  const delay = clamp(rand(7.0, 12.2) / clamp(0.65 + instability * 0.55, 0.7, 2.2), 4.5, 13.5);
+  const nextAt = now + delay;
+  root.collapseAt = root.collapseAt > now ? Math.min(root.collapseAt, nextAt) : nextAt;
+  if (!root.collapseDir) root.collapseDir = any([-1, 1]);
+  if (root.collapseAt > now + 1.6) root.collapseWarned = false;
+  root.next = 0;
+}
+
+function collapseTower(root) {
+  if (!root || !root.stackRider) return;
+  const { buckleHost, topHeavyScore } = towerMetrics(root);
+  const leanDir = root.collapseDir || Math.sign(root.lastSway || 0) || root.face || 1;
+  root.collapseAt = 0;
+  root.collapseWarned = false;
+  root.collapseDir = 0;
+  root.towerFall = false;
+  const pivot = buckleHost && buckleHost.stackRider ? buckleHost : root;
+  const above = pivot.tower().slice(1);
+  if (!above.length) return;
+  pivot.stackRider = null;
+  pivot.shakeOffHat();
+  for (let k = 0; k < above.length; k++) {
+    const p = above[k];
+    p.stackHost = null;
+    p.stackRider = null;
+    p.manualStack = false;
+    p.stackStayUntil = 0;
+    p.lastHitBy = now;
+    const dir = k === above.length - 1 ? leanDir : (k % 2 === 0 ? leanDir : -leanDir * 0.65);
+    const vx = dir * (175 + (k + 1) * 82);
+    const vy = -155 - (k + 1) * 58;
+    if (root.at !== 'bar') p.popHeadOrange(vx);
+    p.tumble(vx, vy);
+    p.disbanding = true;
+    if (playfulPhysics()) p.spinV = Math.sign(dir || 1) * (310 + (k + 1) * 72);
+  }
+  pivot.squash(1.30, 0.70);
+  pivot.next = 0;
+  spawnFx('dizzy', pivot.x, pivot.y - pivot.headH - 6);
+  spawnFx('slam', pivot.x, pivot.y, { hard: false });
+  if (pivot === root && root.mode === 'rest') {
+    root.play(['lie', 1.1], ['lie', undefined, true], ['shake'], ['idle', 1.2]);
+  }
+  above[above.length - 1]?.say(topHeavyScore >= 0.28 ? L('头重脚轻——塌啦！！', 'Top-heavy—TIMBER!!') : L('救命～高塔散架咯！', 'Whoa—tower collapsed!'), 1.6, 'oops');
+}
 
 // 两套贴图的差分中心 [相对中线的横移, 离脚底高度]，让皇冠跟随原图中橘子的起伏。
 const FRUIT_CENTERS = [
@@ -114,10 +247,10 @@ function rememberPin(zone) {
   desk.storage.set('lastPin', zone);
 }
 const PHYS = {
-  soft:   { gain: 0.32, maxV: 2950, g: 1900, wallR: 0.48, floorR: 0.24, maxBounce: 1, bounceMin: 860, barBreak: 1480, winBreak: 1580, hardV: 1460, sq: 0.42, patSq: 0.04, wallCling: 1300, wallBounce: 2050, slideMin: 380, bowlingMin: 680, bowling: 0.52, freeze: 0.032 },
-  normal: { gain: 0.38, maxV: 3350, g: 2050, wallR: 0.62, floorR: 0.35, maxBounce: 2, bounceMin: 760, barBreak: 1580, winBreak: 1680, hardV: 1540, sq: 0.72, patSq: 0.05, wallCling: 1360, wallBounce: 2250, slideMin: 320, bowlingMin: 580, bowling: 0.78, freeze: 0.042 },
-  bouncy: { gain: 0.46, maxV: 3800, g: 2150, wallR: 0.76, floorR: 0.46, maxBounce: 2, bounceMin: 640, barBreak: 1680, winBreak: 1760, hardV: 1620, sq: 1.0,  patSq: 0.08, wallCling: 1260, wallBounce: 2180, slideMin: 260, bowlingMin: 480, bowling: 1.0,  freeze: 0.048 },
-  off:    { gain: 0.30, maxV: 2100, g: 2000, wallR: 0.25, floorR: 0,    maxBounce: 0, bounceMin: 9e9, barBreak: 9e9,  winBreak: 9e9,  hardV: 1650, sq: 0,    patSq: 0,    wallCling: 0,    wallBounce: 0,    slideMin: 9e9, bowlingMin: 9e9, bowling: 0,    freeze: 0 },
+  soft:   { gain: 0.32, maxV: 2950, g: 1900, wallR: 0.48, floorR: 0.24, maxBounce: 1, bounceMin: 860, barBreak: 1480, winBreak: 1580, hardV: 1460, sq: 0.42, patSq: 0.04, wallCling: 1300, wallBounce: 2050, slideMin: 380, bowlingMin: 680, bowling: 0.52, freeze: 0.032, orangeFlingV: 1480, peelV: 2250, collapseV: 3100, towerBreakV: 1360 },
+  normal: { gain: 0.38, maxV: 3350, g: 2050, wallR: 0.62, floorR: 0.35, maxBounce: 2, bounceMin: 760, barBreak: 1580, winBreak: 1680, hardV: 1540, sq: 0.72, patSq: 0.05, wallCling: 1360, wallBounce: 2250, slideMin: 320, bowlingMin: 580, bowling: 0.78, freeze: 0.042, orangeFlingV: 1260, peelV: 1950, collapseV: 2750, towerBreakV: 1440 },
+  bouncy: { gain: 0.46, maxV: 3800, g: 2150, wallR: 0.76, floorR: 0.46, maxBounce: 2, bounceMin: 640, barBreak: 1680, winBreak: 1760, hardV: 1620, sq: 1.0,  patSq: 0.08, wallCling: 1260, wallBounce: 2180, slideMin: 260, bowlingMin: 480, bowling: 1.0,  freeze: 0.048, orangeFlingV: 1080, peelV: 1720, collapseV: 2480, towerBreakV: 1520 },
+  off:    { gain: 0.30, maxV: 2100, g: 2000, wallR: 0.25, floorR: 0,    maxBounce: 0, bounceMin: 9e9, barBreak: 9e9,  winBreak: 9e9,  hardV: 1650, sq: 0,    patSq: 0,    wallCling: 0,    wallBounce: 0,    slideMin: 9e9, bowlingMin: 9e9, bowling: 0,    freeze: 0,     orangeFlingV: 9e9,  peelV: 9e9,  collapseV: 9e9,  towerBreakV: 1550 },
 };
 const phys = () => {
   const key = String(opt('physics', 'soft'));
@@ -255,7 +388,10 @@ function spots(s, k, manual = false) {
     if (w.t - CELL.bh * k < top || w.t > floor - 4) continue;
     add('win', Math.max(0, w.l), Math.min(s.w, w.r), w.t, k, [...things.filter(o => o !== w), ...(dock ? [dock] : [])], w.id);
   }
-  if (s === space) spotsCache.set(key, Object.freeze(out));
+  if (s === space) {
+    if (spotsCache.size > 32) spotsCache.clear();
+    spotsCache.set(key, Object.freeze(out));
+  }
   return out;
 }
 
@@ -407,6 +543,8 @@ function drawPixelFx(draw, b, t) {
     const x = snapPixel(lx + p.x * travel), y = snapPixel(ly + p.y * travel + items.gravity * t * t);
     if (kind === 'wind') {
       pixelRect(draw, x - 10, y, 20, 2, p.color);
+    } else if (kind === 'steam') {
+      pixelRect(draw, x - r, y - r, 2 * r, 2 * r, p.color);
     } else if (kind === 'love') {
       pixelRect(draw, x - 3 * r, y - r, 6 * r, 2 * r, PIXEL_INK);
       pixelRect(draw, x - 2 * r, y - 2 * r, 2 * r, 2 * r, ARCADE[0]);
@@ -473,8 +611,8 @@ function spawnFx(kind, cx, cy, extra = {}) {
     anchorY = broken ? 0.26 : slam || !impact ? 0.83 : 0.5;
     dur = broken ? 0.72 : impact ? 0.56 : kind === 'wind' ? 0.24 : 0.72;
     const word = broken ? '1UP!' : slam ? '+100!' : kind === 'hit' ? any(['CRIT!', 'KO!'])
-      : kind === 'splash' ? 'SPLASH' : kind === 'question' ? (extra.glyph === '!' ? '!' : '?') : kind === 'zzz' ? 'ZZ' : '';
-    const bits = [], n = broken ? 18 : impact ? 12 : kind === 'love' ? 3 : 6;
+      : kind === 'splash' ? 'SPLASH' : kind === 'bubble_pop' ? 'POP!' : kind === 'question' ? (extra.glyph === '!' ? '!' : '?') : kind === 'zzz' ? 'ZZ' : '';
+    const bits = [], n = broken ? 18 : impact ? 12 : kind === 'love' ? 3 : kind === 'bubble_pop' ? 8 : kind === 'steam' ? 5 : 6;
     for (let i = 0; i < n; i++) {
       const a = (i + 0.5) * (impact && !broken && !slam ? 2 : 1) * Math.PI / n;
       let x = Math.cos(a) * rand(0.42, 0.9) * w / 2;
@@ -482,9 +620,21 @@ function spawnFx(kind, cx, cy, extra = {}) {
       if (wall) x = Math.abs(x) * (extra.dir || 1);
       if (slam || !impact) y = -y - 12;
       if (kind === 'wind') { x = Math.sign(extra.vx || 1) * rand(12, 58); y = rand(-30, 8); }
-      bits.push({ x, y, size: rand(3.2, 6.4), color: palette[i % palette.length] });
+      if (kind === 'bubble_pop') {
+        const ba = (i / n) * Math.PI * 2 + rand(-0.2, 0.2), bd = rand(18, 42);
+        x = Math.cos(ba) * bd; y = Math.sin(ba) * bd;
+      } else if (kind === 'steam') {
+        x = (i - 2) * 10 + rand(-4, 4); y = -rand(18, 52);
+      } else if (kind === 'juice') {
+        const ja = (i / n) * Math.PI * 2 + rand(-0.2, 0.2), jd = rand(18, 44);
+        x = Math.cos(ja) * jd; y = Math.sin(ja) * jd - 10;
+      }
+      const color = kind === 'bubble_pop' ? any(['#4DD2FF', '#FFFFFF', '#FFD93D'])
+        : kind === 'steam' ? (i % 2 ? '#FFFFFF' : '#4DD2FF')
+        : kind === 'juice' ? any(['#FFD93D', '#FF9F1C', '#38E54D']) : palette[i % palette.length];
+      bits.push({ x, y, size: rand(3.2, 6.4), color });
     }
-    items = { bits, word, gravity: broken ? 36 : impact ? 14 : 0 };
+    items = { bits, word, gravity: broken ? 36 : kind === 'bubble_pop' || kind === 'juice' ? 22 : impact ? 14 : 0 };
   } else if (kind === 'break') {
     if (style === 'comic') {
       w = 340; h = 215; dur = 0.7; anchorY = 0.26;
@@ -659,12 +809,39 @@ function spawnFx(kind, cx, cy, extra = {}) {
       });
     }
     items = { drops, ring: style !== 'minimal' };
+  } else if (kind === 'bubble_pop') {
+    w = 108; h = 108; dur = 0.46; anchorY = 0.55;
+    const drops = Array.from({ length: style === 'minimal' ? 4 : 7 }, (_, i) => ({
+      a: (i / 7) * Math.PI * 2 + rand(-0.22, 0.22),
+      sp: rand(48, 115),
+      r: rand(1.8, 3.6),
+      c: style === 'pastel' ? any(['#FF8FAB', '#72EFDD', '#FFE66D', '#FFFFFF']) : any(['#BEEFFF', '#FFFFFF', '#FFE38C']),
+    }));
+    items = { drops };
+  } else if (kind === 'steam') {
+    w = 96; h = 92; dur = 0.96; anchorY = 0.84;
+    const wisps = [-14, 0, 14].map((ox, i) => ({ ox, phase: i * 2.1, h: rand(34, 52) }));
+    items = { wisps };
+  } else if (kind === 'juice') {
+    w = 116; h = 96; dur = 0.42; anchorY = 0.62;
+    const n = style === 'minimal' ? 4 : 8;
+    const drops = Array.from({ length: n }, (_, i) => {
+      const a = -Math.PI + (i / Math.max(1, n - 1)) * Math.PI * 1.15 - 0.08 + rand(-0.18, 0.18);
+      const sp = rand(65, 165);
+      return {
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - rand(25, 65),
+        r: rand(2.1, style === 'comic' ? 4.4 : 3.7),
+        c: i === 0 ? '#6BCB4B' : any(['#FF9F1C', '#FFB830', '#FFE66D']),
+      };
+    });
+    items = { drops, ring: style !== 'minimal' };
   }
   const ox = clamp(style === 'pixel' ? snapPixel(cx - w / 2) : cx - w / 2, 0, Math.max(0, space.w - w));
   const oy = clamp(style === 'pixel' ? snapPixel(cy - h * anchorY) : cy - h * anchorY, 0, Math.max(0, space.h - h));
   let slot = FX_SLOTS.find(s => !fxBursts.some(b => b.slot === s));
   if (!slot) {
-    const transient = name => name === 'wind' || name === 'dust' || name === 'spark' || name === 'splash';
+    const transient = name => name === 'wind' || name === 'dust' || name === 'spark' || name === 'splash' || name === 'steam' || name === 'bubble_pop' || name === 'juice';
     const replace = fxBursts.findIndex(b => now - b.start >= b.dur || transient(b.kind));
     if (replace < 0 && transient(kind)) return;
     slot = fxBursts.splice(Math.max(0, replace), 1)[0].slot;
@@ -943,6 +1120,59 @@ function stepFx() {
         draw.push(`circle ${n1(dx)} ${n1(dy)} ${n1(r)} ${d.c}`,
           `circle ${n1(dx - r * 0.28)} ${n1(dy - r * 0.3)} ${n1(r * 0.34)} #FFFFFF`);
       }
+    } else if (b.kind === 'bubble_pop') {
+      if (t < 0.26) {
+        const bt = t / 0.26, r = 10 + ease(bt) * 14, lw = Math.max(0.8, 2.6 * (1 - bt * 0.5));
+        const ringColor = b.style === 'pastel' ? '#72EFDD' : '#8CE0FF';
+        if (b.style === 'comic') draw.push(`ring ${n1(lx)} ${n1(ly)} ${n1(r)} ${n1(lw + 1.4)} 1 #141418`);
+        draw.push(`ring ${n1(lx)} ${n1(ly)} ${n1(r)} ${n1(lw)} 1 ${ringColor}`);
+        draw.push(`poly ${n1(Math.max(0.8, 1.8 * (1 - bt * 0.4)))} #FFFFFF ${arcPts(lx, ly, r * 0.68, r * 0.68, -2.5, -1.2, 6)}`);
+        draw.push(`circle ${n1(lx + 2)} ${n1(ly + 1)} ${n1(Math.max(1.5, 4.2 * (1 - bt * 0.3)))} #FFB84D`);
+      }
+      if (t >= 0.2) {
+        const pt = (t - 0.2) / 0.8, pfade = 1 - pt;
+        for (const d of items.drops) {
+          const dist = 12 + d.sp * (pt * 0.42);
+          const dx = lx + Math.cos(d.a) * dist, dy = ly + Math.sin(d.a) * dist + 18 * pt * pt;
+          const r = d.r * pfade;
+          if (r >= 0.8) {
+            if (b.style === 'comic') draw.push(`circle ${n1(dx)} ${n1(dy)} ${n1(r + 1)} #141418`);
+            draw.push(`circle ${n1(dx)} ${n1(dy)} ${n1(r)} ${d.c}`);
+          }
+        }
+        if (pt < 0.72) {
+          const sr = 6.2 * Math.sin((pt / 0.72) * Math.PI);
+          drawSparkle4(draw, lx - 14 - pt * 10, ly - 12 - pt * 8, sr, b.style === 'pastel' ? '#FF8FAB' : '#FFFFFF', b.style === 'comic' ? '#141418' : null);
+          drawSparkle4(draw, lx + 15 + pt * 10, ly - 8 - pt * 10, sr * 0.85, '#FFE38C', b.style === 'comic' ? '#141418' : null);
+        }
+      }
+    } else if (b.kind === 'steam') {
+      const env = Math.sin(t * Math.PI);
+      const lw = Math.max(0.7, (b.style === 'minimal' ? 1.8 : 2.8) * env);
+      const col = b.style === 'pastel' ? '#FFD6E0' : '#EEF6FF';
+      for (const wisp of items.wisps) {
+        const pts = [];
+        for (let j = 0; j <= 4; j++) {
+          const px = lx + wisp.ox + Math.sin(t * 5 + wisp.phase + j * 0.8) * (4.5 * fade);
+          const py = ly - t * 24 - (j / 4) * wisp.h;
+          pts.push(`${n1(px)} ${n1(py)}`);
+        }
+        if (b.style === 'comic') draw.push(`poly ${n1(lw + 1.4)} #141418 ${pts.join(' ')}`);
+        draw.push(`poly ${n1(lw)} ${col} ${pts.join(' ')}`);
+      }
+    } else if (b.kind === 'juice') {
+      if (items.ring && t < 0.45) {
+        const rt = t / 0.45, r = 7 + ease(rt) * 28, lw = Math.max(0.7, 2.5 * (1 - rt));
+        if (b.style === 'comic') draw.push(`ring ${n1(lx)} ${n1(ly)} ${n1(r)} ${n1(lw + 1.2)} 1 #141418`);
+        draw.push(`ring ${n1(lx)} ${n1(ly)} ${n1(r)} ${n1(lw)} 1 ${b.style === 'pastel' ? '#FFE66D' : '#FFB830'}`);
+      }
+      for (const d of items.drops) {
+        const dx = lx + d.vx * el, dy = ly + d.vy * el + 310 * el * el, r = d.r * (0.35 + 0.65 * fade);
+        if (r < 0.9 || dx < -8 || dx > b.w + 8 || dy > b.h + 8) continue;
+        if (b.style === 'comic') draw.push(`circle ${n1(dx)} ${n1(dy)} ${n1(r + 1.1)} #141418`);
+        draw.push(`circle ${n1(dx)} ${n1(dy)} ${n1(r)} ${d.c}`,
+          `circle ${n1(dx - r * 0.28)} ${n1(dy - r * 0.28)} ${n1(r * 0.34)} #FFFFFF`);
+      }
     }
     if (draw.length) setLayer(b.slot, { x: b.x, y: b.y, w: b.w, h: b.h, hit: false, draw });
     else setLayer(b.slot, null);
@@ -981,6 +1211,7 @@ function spawnOrange(x, y, vx, vy, fromPeer = false) {
   trimOranges(maxToys() - 1, fromPeer);
   if (toys.length >= maxToys()) return null;
   const slot = TOY_SLOTS.find(s => !caughtSlots.has(s) && !toys.some(t => t.slot === s));
+  if (!slot) return null;
   const r = orangeRadius();
   // 连续点扔多颗橘子时尽量错开落点，避免叠在同一处
   let sx = x;
@@ -1007,6 +1238,7 @@ function spawnOrange(x, y, vx, vy, fromPeer = false) {
     vx: vx ?? rand(-320, 320),
     vy: vy ?? rand(-140, 40),
     rot: 0, rotBin: 0, born: now, groundedAt: null, kicks: 0, grab: null, last: now, drawn: false, move: {}, fromPeer: !!fromPeer, flicked: false,
+    golden: false, curveSpin: 0, superBounce: 0, lastTapAt: 0, nextTrailAt: 0, sumoDone: false,
   };
   toys.push(o);
   drawOrange(o, true);
@@ -1067,25 +1299,73 @@ function hatArt(kind, cx, cy, k, deg, hasFruit) {
 }
 
 function drawOrange(o, force = false) {
-  if (!force && o.drawn && o.drawX === o.x && o.drawY === o.y && o.drawRot === o.rot) return;
+  const inGlove = !!o.grab;
+  const gCell = inGlove && (now - o.grab.holdStart < 0.075) ? 0 : 1;
+  const golden = !!o.golden || Math.abs(o.curveSpin || 0) > 0.25;
+  if (!force && o.drawn && o.drawX === o.x && o.drawY === o.y && o.drawRot === o.rot && o.inGlove === inGlove && o.wasGolden === golden && (!inGlove || o.gCell === gCell)) return;
   o.drawX = o.x; o.drawY = o.y; o.drawRot = o.rot;
-  const s = o.r * 2 + 12, x = +(o.x - s / 2).toFixed(1), y = +(o.y - s / 2).toFixed(1);
+  const s = inGlove ? o.r * 2 + 96 : golden ? o.r * 2 + 24 : o.r * 2 + 12, x = +(o.x - s / 2).toFixed(1), y = +(o.y - s / 2).toFixed(1);
   const bin = Math.round(((o.rot * 180) / Math.PI) / 4) % 90;
   const rotChanged = bin !== o.rotBin;
-  const redraw = !o.drawn || force || rotChanged;
+  const gloveChanged = o.inGlove !== inGlove || o.wasGolden !== golden || (inGlove && o.gCell !== gCell);
+  const redraw = !o.drawn || force || rotChanged || gloveChanged;
   if (!redraw && o.move.x === x && o.move.y === y) return;
   o.move.x = x; o.move.y = y;
   const v = redraw ? { x, y } : o.move;
   if (redraw) {
     const cx = s / 2, cy = s / 2;
-    Object.assign(v, {
-      w: s, h: s, hit: true, near: 0,
-      draw: orangeArt(cx, cy, o.r, o.rot),
-    });
+    const draw = orangeArt(cx, cy + (inGlove ? o.r * 0.52 : 0), golden ? o.r * 1.15 : o.r, o.rot);
+    if (golden) {
+      const a = o.rot * 0.7, sr = o.r * 1.28;
+      drawSparkle4(draw, cx + Math.cos(a) * sr, cy + Math.sin(a) * sr, 4.4, '#FFE66D');
+      drawSparkle4(draw, cx - Math.cos(a) * sr, cy - Math.sin(a) * sr, 3.6, '#FFFFFF');
+    }
+    if (inGlove) {
+      const gs = 48;
+      draw.push(`sprite ${n1(cx - gs * 0.45)} ${n1(cy - gs * 0.84)} ${gs} ${gs} 2 2 ${gCell} glove.png`);
+    }
+    Object.assign(v, { w: s, h: s, hit: true, near: 0, cursor: inGlove ? 'none' : 'arrow', draw });
     o.drawn = true;
     o.rotBin = bin;
+    o.inGlove = inGlove;
+    o.wasGolden = golden;
+    o.gCell = gCell;
   }
   setLayer(o.slot, v);
+}
+
+/** 白手套拖拽画圈蓄力（零额外定时器，复用 move 轨迹算 EMA 圆心角累积） */
+function accumSpin(g, x, y, fxAt = null) {
+  if (!playfulPhysics()) return;
+  const dt = clamp(now - (g.spinT || now), 0.004, 0.08);
+  g.spinT = now;
+  if (g.spinCx == null) { g.spinCx = x; g.spinCy = y; g.spinCharge = 0; g.charged = 0; g.spinAng = null; return; }
+  g.spinCx += (x - g.spinCx) * 0.14;
+  g.spinCy += (y - g.spinCy) * 0.14;
+  const dx = x - g.spinCx, dy = y - g.spinCy, rad = Math.hypot(dx, dy);
+  if (rad < 12) {
+    g.spinCharge *= Math.exp(-3.5 * dt);
+    if (Math.abs(g.spinCharge) < 1.2) g.charged = 0;
+    return;
+  }
+  const ang = Math.atan2(dy, dx);
+  if (g.spinAng != null) {
+    let da = ang - g.spinAng;
+    if (da > Math.PI) da -= Math.PI * 2;
+    else if (da < -Math.PI) da += Math.PI * 2;
+    if (Math.abs(da) < 0.03) g.spinCharge *= Math.exp(-3.5 * dt);
+    else g.spinCharge = clamp(g.spinCharge + da, -14, 14);
+  }
+  g.spinAng = ang;
+  if (Math.abs(g.spinCharge) >= Math.PI * 2.7) {
+    g.charged = Math.sign(g.spinCharge);
+    if (fxAt && now >= (g.nextChargeFx || 0)) {
+      g.nextChargeFx = now + 0.3;
+      spawnFx('crown_pop', fxAt.x, fxAt.y);
+    }
+  } else if (Math.abs(g.spinCharge) < Math.PI * 1.4) {
+    g.charged = 0;
+  }
 }
 
 function removeOrange(o) {
@@ -1109,7 +1389,7 @@ function clearAllToys() {
 
 /** 尽量为每只卡皮巴拉分配离自己最近且不扎堆的橘子：若多只正追同一颗旧橘子，仅保留最近的那一只，其余自动分头去追新橘子 */
 function assignOranges(allowBar = false, except = null, respectPin = false) {
-  const free = toys.filter(t => !t.grab);
+  const free = toys.filter(t => !t.grab && !(t.stackCascade && t.vy < 180 && now - t.born < 0.75));
   if (!free.length) return false;
   const byToy = new Map();
   for (const p of pets) {
@@ -1129,7 +1409,7 @@ function assignOranges(allowBar = false, except = null, respectPin = false) {
 
   const candidates = pets.filter(p =>
     p !== except && p.mode !== 'gone' && p.mode !== 'held' && p.mode !== 'fall' && p.mode !== 'slide' && p.mode !== 'wallslide'
-    && !(p.mode === 'rest' && p.act === 'eat')
+    && !(p.mode === 'rest' && p.act === 'eat') && !p.stackPreview
     && !keep.has(p)
     && (allowBar || (p.at !== 'bar' && (p.mode === 'rest' || p.mode === 'walk') && p.act !== 'sleep' && !p.then)),
   );
@@ -1168,6 +1448,18 @@ function stepToys() {
     const wasY = o.y;
     // 屏幕上方外侧同样用紧凑回拉重力，避免甩出屏幕上沿后久久不回
     o.vy += (o.y < 0 ? 5200 : 2100) * dt;
+    // 链球蓄力马格努斯香蕉球弧线偏转
+    if (Math.abs(o.curveSpin || 0) > 0.12 && o.groundedAt == null) {
+      o.vx += -o.vy * o.curveSpin * 0.52 * dt;
+      o.vy += o.vx * o.curveSpin * 0.26 * dt;
+      o.curveSpin *= Math.exp(-1.35 * dt);
+      if (Math.abs(o.curveSpin) < 0.12) o.curveSpin = 0;
+      o.rot += o.curveSpin * 5 * dt;
+      if (now >= (o.nextTrailAt || 0)) {
+        o.nextTrailAt = now + 0.14;
+        spawnFx('spark', o.x, o.y, { dir: Math.sign(o.vx) || 1 });
+      }
+    }
     o.x += o.vx * dt;
     o.y += o.vy * dt;
     if (Math.abs(o.vx) > 6) o.rot += (o.vx * dt) / o.r;
@@ -1180,10 +1472,16 @@ function stepToys() {
     }
     if (o.y + o.r >= ground) {
       o.y = ground - o.r;
+      o.curveSpin = 0;
       if (o.receiver && now >= o.passAt - 0.06 && Math.abs(o.receiver.x - o.x) < o.receiver.half + o.r) {
         // 接球点落在鼻尖，先卸掉落地反弹速度，下一步由接球者决定回顶或吃掉。
         o.vx = o.vy = 0;
         o.passAt = now;
+      } else if (o.superBounce > 0 && Math.abs(o.vy) > 130) {
+        o.superBounce--;
+        o.vy = -Math.max(460, Math.abs(o.vy) * 0.84);
+        o.vx = clamp(o.vx * 0.94 + rand(-90, 90), -620, 620);
+        spawnFx('juice', o.x, ground - 4);
       } else if (Math.abs(o.vy) > 150) { o.vy *= -0.52; o.vx *= 0.86; }
       else { o.vy = 0; o.vx *= Math.exp(-3.2 * dt); if (Math.abs(o.vx) < 8) o.vx = 0; }
     }
@@ -1224,6 +1522,29 @@ function stepToys() {
       }
       if (!toys.includes(o)) continue;
     }
+    // 高速用户飞橘擦过 3 层以上叠罗汉身体：震出摇晃波并只震落塔尖多余皇冠（绝不撞塌水豚塔）
+    if (o.flicked && playfulPhysics() && Math.hypot(o.vx, o.vy) > 520 && now - o.lastJuggleAt > 0.25) {
+      for (const p of pets) {
+        if (p.grab || !p.stackRider || p.stackHost) continue;
+        const tower = p.tower();
+        if (tower.length < 3) continue;
+        const spire = tower[tower.length - 1];
+        if (Math.abs(o.x - p.x) < p.half * 0.9 + o.r && o.y <= p.y && o.y >= spire.y - spire.headH) {
+          o.lastJuggleAt = now;
+          o.vx = -o.vx * 0.55; o.vy = -Math.max(220, Math.abs(o.vy) * 0.5);
+          p.swayUntil = Math.max(p.swayUntil || 0, now + 4.5);
+          tower.forEach((m, idx) => { m.waveAt = now + idx * 0.045; m.waveStrength = 0.14; m.next = 0; });
+          spawnFx('juice', o.x, o.y);
+          if (spire.extraOranges > 0 && spire.blowOrange(Math.sign(o.vx) || 1)) {
+            spire.say(L('谁拿橘子砸塔！皇冠晃掉啦！', 'Orange sniper shook my crown off!'), 1.6, 'oops');
+          } else {
+            p.say(L('哈哈底盘超稳，砸不倒！', 'Rock solid tower, unshakable!'), 1.4, 'happy');
+          }
+          break;
+        }
+      }
+    }
+    if (o.groundedAt != null) o.stackCascade = null;
     // 接力传球有指定接收者。其它飞行橘子每帧只允许一只宠物触球。
     if (o.groundedAt != null || o.receiver || Math.hypot(o.vx, o.vy) <= 140 || now - o.born <= 0.04 || now - o.lastJuggleAt <= 0.16) continue;
     for (const p of pets) {
@@ -1231,7 +1552,50 @@ function stepToys() {
           || (o.poppedBy === p && now - o.born < 0.35)
           || (p.mode !== 'rest' && p.mode !== 'walk' && p.mode !== 'wallcling' && p.mode !== 'stack')) continue;
       const head = p.headPos(orangeHead);
-      if (Math.hypot(o.x - head.x, o.y - head.y) > 32 * p.k + o.r) continue;
+      const isCascade = o.stackCascade === p && o.vy > 0 && now - o.born > 0.16;
+      if (Math.hypot(o.x - head.x, o.y - head.y) > (isCascade ? 46 : 32) * p.k + o.r) continue;
+      if (isCascade) {
+        if (!p.hasOrange) {
+          removeOrange(o);
+          p.restoreOrange();
+          p.squash(1.12, 0.88);
+          spawnFx('crown_pop', head.x, head.y);
+          p.say(L('接住底座传上来的橘子啦！', 'Caught the tossed orange!'), 1.5, 'orange');
+          p.next = 0;
+          break;
+        }
+        if (p.extraOranges < 2) {
+          removeOrange(o);
+          p.extraOranges++;
+          p.crownSettleAt = now + 0.85;
+          p.squash(1.12, 0.88);
+          const root = p.stackRoot(), tower = root.tower();
+          root.swayUntil = Math.max(root.swayUntil || 0, now + 1.8);
+          for (let k = 0; k < tower.length; k++) {
+            const m = tower[tower.length - 1 - k];
+            m.waveAt = now + k * 0.05;
+            m.waveStrength = 0.12 * Math.pow(0.84, k);
+            m.next = 0;
+          }
+          spawnFx('crown_pop', head.x, head.y - (p.onWall ? 0 : p.extraOranges * 18 * p.k));
+          spawnFx('juice', head.x, head.y);
+          p.say(p.onWall ? L('横塔传橘皇冠接稳啦！', 'Caught wall-stack orange crown!') : L('接住底座传上来的橘子皇冠！', 'Caught the upward orange crown!'), 1.5, 'orange');
+          p.next = 0;
+          break;
+        }
+        o.stackCascade = null;
+        o.golden = true;
+        o.vy = -rand(390, 480);
+        o.vx = (p.face || 1) * rand(240, 360);
+        o.lastJuggleAt = now;
+        p.squash(1.14, 0.88);
+        spawnFx('juice', head.x, head.y);
+        spawnFx('crown_pop', head.x, head.y);
+        p.say(L('三颗橘子满啦，头球传出去！', '3-orange crown full, header pass!'), 1.5, 'orange');
+        p.next = 0;
+        moving = true;
+        break;
+      }
       if (!p.hasOrange && o.vy > -60) {
         removeOrange(o);
         p.restoreOrange();
@@ -1241,32 +1605,74 @@ function stepToys() {
         p.next = 0;
         break;
       }
-      if (on('creative') && p.stackHost && p.hasOrange && p.extraOranges < 2 && o.vy > 60) {
+      if (on('creative') && p.stackHost && !p.stackRider && isBarHangRoot(p.stackRoot())) {
+        eatOrange(p, o, false);
+        p.say(L('猴子捞月捞到橘子啦 ♥', 'Caught an orange mid-hang ♥'), 1.6);
+        break;
+      }
+      if (on('creative') && p.stackHost && p.hasOrange && p.extraOranges < 2 && (p.onWall || o.vy > 60)) {
         removeOrange(o);
         p.extraOranges++;
         p.crownSettleAt = now + 0.85;
         p.squash(1.12, 0.88);
-        const tower = p.stackRoot().tower();
+        const root = p.stackRoot(), tower = root.tower();
+        root.swayUntil = Math.max(root.swayUntil || 0, now + 1.8);
         for (let k = 0; k < tower.length; k++) {
           const m = tower[tower.length - 1 - k];
           m.waveAt = now + k * 0.05;
           m.waveStrength = 0.12 * Math.pow(0.84, k);
           m.next = 0;
         }
-        spawnFx('crown_pop', head.x, head.y - p.extraOranges * 18 * p.k);
-        p.say(L('塔尖稳接橘子皇冠！', 'Tower spire orange crown!'), 1.5);
+        spawnFx('crown_pop', head.x, head.y - (p.onWall ? 0 : p.extraOranges * 18 * p.k));
+        p.say(p.onWall ? L('横着也能接住橘子皇冠！', 'Sideways orange crown catch!') : L('塔尖稳接橘子皇冠！', 'Tower spire orange crown!'), 1.5);
         break;
       }
-      if (playfulPhysics() && !p.stackHost && !p.onWall && o.vy > 110 && o.juggles < 2 && toys.length <= 2) {
-        o.juggles++; o.lastJuggleAt = now;
-        o.y = head.y - o.r - 4;
-        o.vy = -rand(380, 480);
-        o.vx = clamp(o.vx * 0.4 + rand(-90, 90), -240, 240);
-        p.squash(1.1, 0.9);
-        spawnFx('crown_pop', head.x, head.y);
-        p.say(L(`颠球 x${o.juggles}！`, `Juggle x${o.juggles}!`), 1.1);
-        p.next = 0; moving = true;
-        break;
+      if (playfulPhysics() && !p.stackHost && !p.onWall && o.vy > 110 && toys.length <= 2) {
+        const mate = on('creative') && o.juggles < 4
+          ? pets.find(m => m !== p && m !== o.lastPasser && !m.grab && !m.stackHost && !m.stackRider && !m.onWall
+              && m.mode === 'rest' && m.act !== 'sleep' && m.act !== 'eat' && !inFormation(m)
+              && m.at === p.at && m.id === p.id && Math.abs(m.y - p.y) < 4
+              && Math.abs(m.x - p.x) >= 105 && Math.abs(m.x - p.x) <= 420)
+          : null;
+        if (mate) {
+          const mateHead = mate.headPos();
+          const dur = clamp(Math.abs(mateHead.x - head.x) / 420, 0.46, 0.76);
+          o.juggles++; o.lastJuggleAt = now; o.lastPasser = p;
+          o.y = head.y - o.r - 4;
+          o.vx = (mateHead.x - o.x) / dur;
+          o.vy = (mateHead.y - o.r - 4 - o.y - 0.5 * 2100 * dur * dur) / dur;
+          p.face = Math.sign(mate.x - p.x) || p.face;
+          mate.face = -p.face;
+          mate.then = null;
+          mate.play(['look', dur + 0.25], ['idle', 1]);
+          mate.next = 0;
+          p.squash(1.12, 0.89);
+          spawnFx('crown_pop', head.x, head.y);
+          p.say(L(`排球对颠 x${o.juggles}！`, `Header volley x${o.juggles}!`), 1.15);
+          p.next = 0; moving = true;
+          break;
+        }
+        if (o.juggles < 2) {
+          o.juggles++; o.lastJuggleAt = now;
+          o.y = head.y - o.r - 4;
+          o.vy = -rand(380, 480);
+          o.vx = clamp(o.vx * 0.4 + rand(-90, 90), -240, 240);
+          p.squash(1.1, 0.9);
+          spawnFx('crown_pop', head.x, head.y);
+          p.say(L(`颠球 x${o.juggles}！`, `Juggle x${o.juggles}!`), 1.1);
+          p.next = 0; moving = true;
+          break;
+        }
+        if (o.juggles >= 4 && on('creative') && p.hasOrange && p.extraOranges < 1) {
+          removeOrange(o);
+          p.extraOranges++;
+          p.crownSettleAt = now + 0.85;
+          p.squash(1.12, 0.88);
+          spawnFx('crown_pop', head.x, head.y);
+          p.say(L('扣球得分，稳顶皇冠！', 'Volley point, crowned!'), 1.5);
+          p.next = 0;
+          break;
+        }
       }
     }
   }
@@ -1288,13 +1694,14 @@ function stepToys() {
           const imp = -0.82 * vn;
           a.vx -= imp * nx; a.vy -= imp * ny;
           b.vx += imp * nx; b.vy += imp * ny;
+          if (-vn > 220 && on('creative')) spawnFx('juice', (a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
           moving = true;
         }
       }
     }
   }
   for (const o of toys) drawOrange(o);
-  return moving ? motionMs() : held ? 32 : 120;
+  return moving ? motionMs() : held ? 32 : 450;
 }
 
 function toyMouseEvent(o, e) {
@@ -1323,19 +1730,39 @@ function toyMouseEvent(o, e) {
       g.stillPos.x = o.x; g.stillPos.y = o.y; g.stillSince = now;
     }
     recordMove(g.path, e);
+    accumSpin(g, e.x, e.y, o);
+    if (g.charged) { o.golden = true; o.rot += g.charged * 0.42; }
     drawOrange(o);
   }
   if (e.type === 'up' && o.grab) {
-    const tv = throwVel(o.grab.path, e.x, e.y, 0.34, 1750);
+    const g = o.grab;
+    const tv = throwVel(g.path, e.x, e.y, 0.34, 1750);
     o.x = e.x; o.y = e.y; o.grab = null; o.born = now;
     endLure(o);
     const spd = Math.hypot(tv.vx, tv.vy);
-    if (on('creative') && spd < 360 && wearOrange(o)) return;
+    if (on('creative') && spd < 360 && !g.charged && wearOrange(o)) return;
     if (spd > 40) {
       o.vx = tv.vx;
       o.vy = tv.vy;
       o.flicked = spd >= 280;
+      if (g.charged && spd > 180) {
+        o.golden = true;
+        o.curveSpin = g.charged * clamp(spd * 0.0052, 2.4, 6.2);
+        spawnFx('juice', o.x, o.y);
+      }
+    } else if (on('creative') && now - (o.lastTapAt || 0) < 0.36) {
+      // 双击地面橘子 -> 充能为 3 连高弹黄金橘！
+      o.lastTapAt = 0;
+      o.golden = true;
+      o.superBounce = 3;
+      o.vx = rand(-460, 460);
+      o.vy = -780;
+      o.flicked = true;
+      spawnFx('juice', o.x, o.y);
+      assignOranges(true);
+      return;
     } else {
+      o.lastTapAt = now;
       // 轻点一下橘子：往上弹一跳并吸引空闲卡皮巴拉来追
       o.vx = rand(-320, 320); o.vy = -520;
     }
@@ -1343,14 +1770,111 @@ function toyMouseEvent(o, e) {
   }
 }
 
-// ---------- 时段问候小台词 ----------
-function timeLine() {
-  const h = new Date().getHours();
-  if (h >= 23 || h < 5) return any([L('这么晚还不睡呀', 'Up late tonight?'), L('夜深啦，早点歇', 'Time to wind down'), L('困困的…', 'Getting sleepy...')]);
-  if (h >= 6 && h <= 10) return any([L('早安，今天也稳稳的', 'Morning, stay chill'), L('新的一天开始啦', 'Fresh new day')]);
-  if (h >= 11 && h <= 13) return any([L('该干饭啦', 'Lunchtime!'), L('中午吃点啥', "What's for lunch?")]);
-  if (h >= 17 && h <= 19) return any([L('快下班了吗', 'Wrapping up?'), L('傍晚风真舒服', 'Nice evening breeze')]);
-  return any([L('…', '…'), L('不急，慢慢来', 'No rush'), L('橘子还在头上', 'Orange still balanced'), L('今天也很稳', 'All chill today'), L('发会儿呆', 'Just vibing')]);
+// ---------- 时段与场景问候台词（防连续重复，区分单豚/大家庭与场景） ----------
+function timeLine(at = 'floor', pet = null) {
+  const dt = new Date(), h = dt.getHours(), day = dt.getDay();
+  if (pets.length === 1 && Math.random() < 0.28) {
+    return pickLine('solo_idle', [
+      L('独生豚拥有整片桌面！', 'Solo capy owns the whole desktop!'),
+      L('一个人顶橘子也很稳当', 'Balancing solo, pure zen'),
+      L('就咱俩安安静静待会儿～', 'Just the two of us chilling~'),
+    ]);
+  }
+  if (pet && pets.length >= 2 && Math.random() < 0.22) {
+    if (BUILD[pet.i] >= 0.95) {
+      return pickLine('big_bro', [
+        L('大哥看着呢，大家排好队', 'Big bro on watch, stay cozy'),
+        L('稳住底盘，天塌了大哥顶着', 'Big bro holds the fort'),
+      ]);
+    }
+    if (BUILD[pet.i] <= 0.72) {
+      return pickLine('smol_capy', [
+        L('虽然个子小，顶橘子不输哦', 'Tiny paws, big orange balance'),
+        L('跟在大家后面最有安全感～', 'Cozy hanging out with the crew~'),
+      ]);
+    }
+  }
+  if (at === 'bar' && Math.random() < 0.55) {
+    return pickLine('bar_idle', [
+      L('顶栏风景独好，一览众山小', 'Great view from the top bar'),
+      L('躲在状态栏里偷偷看你', 'Peeking from the status bar'),
+      L('上面空气真清新～', 'Fresh air up here~'),
+      L('我是顶栏小保安，一切正常', 'Top bar security, all clear'),
+    ]);
+  }
+  if (at === 'win' && Math.random() < 0.55) {
+    return pickLine('win_idle', [
+      L('借你窗口顶上歇歇脚', 'Resting on your window'),
+      L('在标题栏上晒会儿太阳～', 'Sunbathing on the title bar~'),
+      L('看你敲字真认真', 'You look super focused'),
+      L('别紧张，我坐得很稳', 'No worries, sitting steady'),
+    ]);
+  }
+  if ((day === 0 || day === 6) && h >= 9 && h <= 21 && Math.random() < 0.25) {
+    return pickLine('weekend', [
+      L('周末就要像水豚一样躺平～', 'Weekend capybara chill mode~'),
+      L('今天不赶时间，晒太阳咯', 'No rush today, just sun & vibes'),
+    ]);
+  }
+  if (h >= 23 || h < 5) {
+    return pickLine('t_night', [
+      L('这么晚还在忙呀，注意护眼哦', 'Up late? Rest your eyes a bit'),
+      L('夜深啦，存好档早点睡', 'Late night—save & get some rest'),
+      L('我陪你再待会儿，别熬太晚', "I'll keep you company, don't stay up too late"),
+      L('困困水豚在线陪夜…', 'Sleepy capy on night watch...'),
+    ]);
+  }
+  if (h >= 6 && h < 9) {
+    return pickLine('t_early', [
+      L('早安，精神状态很稳定', 'Morning! Calm vibes loaded'),
+      L('先顶颗橘子清醒一下', 'Balancing an orange to wake up'),
+      L('今天也慢慢来，不着急', 'Take it slow today, no rush'),
+      L('晨光暖洋洋的～', 'Warm morning sunshine~'),
+    ]);
+  }
+  if (h >= 9 && h < 11) {
+    return pickLine('t_work', [
+      L('天塌下来也有水豚顶着', 'Even if the sky falls, capy holds it'),
+      L('深呼吸，问题不大', 'Deep breath, no big deal'),
+      L('喝口水润润嗓子吧', 'Remember to sip some water'),
+      L('情绪稳定度：100%', 'Emotional stability: 100%'),
+    ]);
+  }
+  if (h >= 11 && h <= 13) {
+    return pickLine('t_lunch', [
+      L('该干饭啦，橘子管够', 'Lunchtime! Plenty of oranges'),
+      L('人是铁饭是钢，先去吃饭', 'Fuel up first, work later'),
+      L('闻到外卖的香味了…', 'Smells like lunch is near...'),
+    ]);
+  }
+  if (h >= 14 && h <= 16) {
+    return pickLine('t_afternoon', [
+      L('下午茶时间，来颗甜橘子？', 'Afternoon tea—want a sweet orange?'),
+      L('眼皮有点重，咪五分钟…', 'Eyelids heavy, 5-min power nap...'),
+      L('摸鱼也是生产力的一部分', 'A tiny break boosts focus'),
+      L('伸个懒腰继续稳住', 'Big stretch, stay chill'),
+    ]);
+  }
+  if (h >= 17 && h <= 19) {
+    return pickLine('t_evening', [
+      L('快下班啦，收拾好心情', 'Wrapping up soon—nice work today'),
+      L('今天辛苦啦，给自己点个赞', 'You did great today!'),
+      L('傍晚风吹着真舒服～', 'Nice evening breeze~'),
+    ]);
+  }
+  if (h >= 20 && h <= 22) {
+    return pickLine('t_late', [
+      L('晚上好，放空一会儿吧', 'Good evening, time to unwind'),
+      L('慢悠悠的时间最舒服', 'Slow evening vibes are the best'),
+      L('头顶橘子，万事不愁', 'Orange on head, zero worries'),
+    ]);
+  }
+  return pickLine('t_chill', [
+    L('不急，慢慢来', 'No rush, take it easy'),
+    L('橘子还在头上，心就很稳', 'Orange balanced, mind peaceful'),
+    L('今天也很稳', 'All chill today'),
+    L('发会儿呆也是正经事', 'Daydreaming is serious business'),
+  ]);
 }
 
 // ---------- 状态 ----------
@@ -1426,11 +1950,11 @@ function towerTop(base) {
 
 function catchBase(c) {
   return !c.removed && !c.grab && !c.stackHost && (c.mode === 'rest' || c.mode === 'walk')
-    && stackSurface(c.at) && c.act !== 'sleep' && now - c.lastHitBy >= 0.45;
+    && flatSurface(c.at) && c.act !== 'sleep' && now - c.lastHitBy >= 0.45;
 }
 
 function needsCatch(p) {
-  return p.mode === 'fall' && !p.removed && !p.grab && !p.disbanding;
+  return p.mode === 'fall' && !p.removed && !p.grab && !p.disbanding && !p.stackRider && !p.towerFall;
 }
 
 function readyToCatch(c) {
@@ -1503,6 +2027,37 @@ function updateCatchers() {
   }
 }
 
+// ---------- 暖系情绪对话气泡（5 档情绪主题、指向小尾巴、微徽标、移动期间零重绘） ----------
+const TALK_THEMES = {
+  chill:  { border: '#C69C72', shadow: '#5C4028', bg: '#FFF9F0', hi: '#FFFFFF', fg: '#4A3222', badge: '#D4A06A' },
+  happy:  { border: '#E58F83', shadow: '#6E3832', bg: '#FFF5F3', hi: '#FFFFFF', fg: '#572B27', badge: '#FF6B8B' },
+  orange: { border: '#E59638', shadow: '#6B4214', bg: '#FFF8EC', hi: '#FFFFFF', fg: '#593610', badge: '#FF9F1C' },
+  oops:   { border: '#DC7659', shadow: '#682E1E', bg: '#FFF5EE', hi: '#FFFFFF', fg: '#5C281B', badge: '#FF5A36' },
+  sleep:  { border: '#8EA3C2', shadow: '#36455C', bg: '#F4F7FC', hi: '#FFFFFF', fg: '#334359', badge: '#7B9ACC' },
+};
+function inferMood(text, mood) {
+  if (mood && Object.prototype.hasOwnProperty.call(TALK_THEMES, mood)) return mood;
+  const s = String(text);
+  if (/[♥♪★]|舒服|贴贴|欢迎|回来|满分|合唱|广播操|团队|胜利|谢谢|仗义|好球|好准|Purr|comfy|Happy|Victory|Thanks|Welcome|10\/10/i.test(s)) return 'happy';
+  if (/橘|香|甜|开饭|皇冠|爆汁|顶球|排球|颠球|orange|yum|crown|volley|juggle|juicy/i.test(s)) return 'orange';
+  if (/睡|困|梦|哈欠|夜深|熬|五分钟|Zzz|nap|sleep|yawn|dream/i.test(s)) return 'sleep';
+  if (/哎|哇|晕|重|压扁|塌|散架|穿了|碎啦|空啦|地震|飞了|甩飞|烫|抓不住|@_@|Whoa|Oops|Heavy|Timber|Dizzy|Squished|meteor/i.test(s)) return 'oops';
+  return 'chill';
+}
+const NARROW_CJK = new Set([...'，。！？：；、（）「」【】…—～·']);
+const NARROW_ASCII = new Set([...' iIl1.,!:\';|`']);
+function measureTalkW(str) {
+  let px = 0;
+  for (const ch of str) {
+    const code = ch.charCodeAt(0);
+    if (code > 255) px += NARROW_CJK.has(ch) ? 10.4 : (ch === '♥' || ch === '♪' || ch === '★' || ch === '✦') ? 10.6 : 12.2;
+    else if (NARROW_ASCII.has(ch)) px += 4.0;
+    else if (code >= 65 && code <= 90) px += 7.6;
+    else px += 6.6;
+  }
+  return px;
+}
+
 class Pet {
   constructor(i) {
     this.i = i; this.name = `pet${i}`;
@@ -1514,6 +2069,7 @@ class Pet {
       vx: 0, v: 0, sx: 1, sy: 1, freezeUntil: 0, bounces: 0, maxImpactV: 0,
       barBroken: false, winBroken: new Set(), wallDir: 0, wallEnd: 0, wallGoalY: 0, wallCatch: false, wallDecel: 0, wallStopY: 0,
       stackHost: null, stackRider: null, stackPreview: false, nextSweat: 0, waveAt: 0,
+      swayUntil: 0, chimeAmp: 0, nextChimeAt: 0, lastNearWake: 0,
       seat: {}, wheelCount: 0, wheelResetAt: 0, lastSwapAt: 0,
       ledge: null, winAnchor: null, lastWinRideSay: 0,
       catchTarget: null, catchGoal: 0, lastCatchCallAt: -Infinity, disbanding: false,
@@ -1525,6 +2081,10 @@ class Pet {
       followTarget: null, trainUntil: 0, nextBounce: 0, cheerAt: 0, grab: null,
       lastHitBy: 0, lastDodge: 0, hoverStart: 0, hoverPos: null,
       patCount: 0, lastPat: 0, shakeLog: [], nextZzz: 0, dreaming: false,
+      planSpot: null, planWall: null, vaultCoolUntil: 0, nextVaultSayAt: 0, lastSepAt: 0, nextSteamAt: 0,
+      coyoteUntil: 0, coyoteVx: 0, winShake: [], chimney: null,
+      collapseAt: 0, collapseWarned: false, lastSway: 0, greetSize: 0,
+      swayPhase: 0, swayClock: 0, swaySmooth: 0, collapseDir: 0,
     });
   }
   get fullK() { return clamp(baseSize(this.i) * this.scaleMul, 0.24, 1.85); }
@@ -1535,6 +2095,109 @@ class Pet {
     for (const p of this.places) if (p.at === this.at && p.id === this.id && inside(p, this.x)) return p;
   }
   mates(p) { return pets.filter(o => o !== this && o.mode !== 'gone' && o.mode !== 'held' && o.mode !== 'stack' && o.at === p.at && Math.abs(o.y - p.y) < 2); }
+  matePos(o, p) {
+    if (o === this || o.removed || o.mode === 'gone' || o.mode === 'held' || o.mode === 'stack') return null;
+    if (o.trip && !o.trip.stackTarget && !o.trip.wallTarget && o.trip.p
+        && o.trip.p.at === p.at && o.trip.p.id === p.id && Math.abs(o.trip.p.y - p.y) < 3) {
+      return o.trip.runAfter ?? o.trip.to.x;
+    }
+    if (o.planSpot && o.planSpot.at === p.at && o.planSpot.id === p.id && Math.abs(o.planSpot.y - p.y) < 3) {
+      return o.planSpot.x;
+    }
+    if (!o.trip && o.at === p.at && o.id === p.id && Math.abs(o.y - p.y) < 3) {
+      return o.goal ?? o.x;
+    }
+    return null;
+  }
+  mateHalf(o, p) {
+    if (o.trip && !o.trip.stackTarget && !o.trip.wallTarget && o.trip.p?.at === p.at) return (CELL.bw * o.trip.p.k) / 2;
+    if (o.planSpot && o.planSpot.at === p.at) return (CELL.bw * o.planSpot.k) / 2;
+    return o.half;
+  }
+  spotSlot(p, want, gapMul = 1.08) {
+    const myHalf = (CELL.bw * p.k) / 2;
+    const occ = [];
+    for (let i = 0; i < pets.length; i++) {
+      const o = pets[i];
+      const mx = this.matePos(o, p);
+      if (mx == null) continue;
+      occ.push([mx, this.mateHalf(o, p)]);
+      if (!o.trip && o.at === p.at && o.id === p.id && Math.abs(o.y - p.y) < 3 && Math.abs(o.x - mx) > 8) {
+        occ.push([o.x, o.half * 0.85]);
+      }
+    }
+    const base = clamp(want ?? rand(p.l, p.r), p.l, p.r);
+    if (!occ.length) return base;
+    const clearance = x => {
+      let minC = Infinity;
+      for (let i = 0; i < occ.length; i++) {
+        const c = Math.abs(x - occ[i][0]) - (myHalf + occ[i][1]) * gapMul;
+        if (c < minC) minC = c;
+      }
+      return minC;
+    };
+    const c0 = clearance(base);
+    if (c0 >= 0) return base;
+    let bestX = base, bestC = c0;
+    const step = Math.max(7, myHalf * 0.5);
+    const maxSpan = Math.max(base - p.l, p.r - base);
+    const maxK = Math.ceil(maxSpan / step) + 1;
+    for (let k = 1; k <= maxK; k++) {
+      const off = k * step;
+      for (const sgn of [-1, 1]) {
+        const cand = base + sgn * off;
+        if (cand < p.l - 0.5 || cand > p.r + 0.5) continue;
+        const cx = clamp(cand, p.l, p.r);
+        const c = clearance(cx);
+        if (c >= 0) return cx;
+        if (c > bestC) { bestC = c; bestX = cx; }
+      }
+    }
+    for (const edge of [p.l, p.r]) {
+      const c = clearance(edge);
+      if (c > bestC) { bestC = c; bestX = edge; }
+    }
+    return bestX;
+  }
+  separateFromMates(p = this.here) {
+    if (!p || this.mode !== 'rest' || this.stackHost || this.stackRider || this.grab || inFormation(this) || this.lureToy) return false;
+    let hit = null;
+    for (let i = 0; i < pets.length; i++) {
+      const o = pets[i];
+      if (o === this || o.removed || o.mode !== 'rest' || o.stackHost || o.grab || inFormation(o)) continue;
+      if (o.at !== p.at || o.id !== p.id || Math.abs(o.y - p.y) >= 3) continue;
+      const ratio = this.pairedNap && o.pairedNap ? 0.72 : 0.86;
+      if (Math.abs(o.x - this.x) < (o.half + this.half) * ratio) { hit = o; break; }
+    }
+    if (!hit) return false;
+    this.lastSepAt = now;
+    const slotX = this.spotSlot(p, this.x, 1.04);
+    let clearAll = true;
+    for (let i = 0; i < pets.length; i++) {
+      const m = pets[i];
+      if (m === this || m.removed || m.mode !== 'rest' || m.stackHost || m.grab) continue;
+      if (m.at !== p.at || m.id !== p.id || Math.abs(m.y - p.y) >= 3) continue;
+      if (Math.abs(slotX - m.x) < (m.half + this.half) * 0.84) { clearAll = false; break; }
+    }
+    if (clearAll && Math.abs(slotX - this.x) >= 6) {
+      this.squash(0.94, 1.06);
+      hit.squash(0.95, 1.05);
+      hit.next = 0;
+      this.walk(slotX, Math.abs(slotX - this.x) > 120);
+      return true;
+    }
+    const sameZone = this.free(this.places.filter(q => q !== p && q.at === p.at));
+    const alt = sameZone.find(q => q.r - q.l >= this.half * 2.05);
+    if (alt) {
+      this.go(alt, this.spotSlot(alt, this.x));
+      return true;
+    }
+    if (on('creative') && this.fitsStack(towerTop(hit))) {
+      this.tryStack(towerTop(hit), false);
+      return true;
+    }
+    return false;
+  }
   stackDepth() { let d = 0, h = this.stackHost; while (h && d < 5) { d++; h = h.stackHost; } return d; }
   stackRoot() {
     let p = this;
@@ -1562,29 +2225,41 @@ class Pet {
     if (guard > 4 || this.removed || !pets.includes(this)) return false;
     if (!expectRider && this.grab) return false;
     if (this.stackRider && this.stackRider !== expectRider) return false;
-    // 端塔时整条链的 at 都可能为空。先沿链验证现有骑手，再检查地面支撑。
+    // 端塔或整座空降/滑行时整条链的 at 都可能为空。先沿链验证现有骑手，再检查支撑面。
     if (this.mode === 'held') return !!(expectRider && this.grab?.carryTower);
+    if (this.mode === 'fall' || this.mode === 'slide') return !!(expectRider && this.towerFall);
     if (this.mode === 'stack') return !!this.stackHost && this.stackHost.canHost(this, guard + 1);
     if (!stackSurface(this.at)) return false;
+    if (this.at === 'wall') return this.mode === 'wallcling';
     if (this.mode === 'rest') return true;
-    return this.mode === 'walk' && !!expectRider && this.act === 'walk' && !expectRider.stackRider;
+    return this.mode === 'walk' && this.at !== 'bar' && !!expectRider && this.act === 'walk' && !expectRider.stackRider;
   }
   fitsStack(host) {
     if (!host || host === this || !host.canHost()) return false;
     const root = host.stackRoot();
-    if (root === this || root.mode !== 'rest' || root.grab) return false;
+    if (root === this || root.grab) return false;
+    if (root.at === 'wall' ? root.mode !== 'wallcling' : root.mode !== 'rest') return false;
     if (this.stackRider && !(this.mode === 'held' && this.grab?.carryTower)) return false;
-    let seatY = host.y - (SEATS[host.act] ?? SEATS.sitting)[0] * host.k;
     let depth = host.stackDepth() + 1, top = this;
-    while (top.stackRider && depth < 5) {
-      seatY -= SEATS.sit[0] * top.fullK;
-      top = top.stackRider;
-      depth++;
+    while (top.stackRider && depth < 5) { top = top.stackRider; depth++; }
+    if (depth >= 5) return false;
+    if (root.at === 'wall') {
+      let span = (SEATS[host.act] ?? SEATS.sitting)[0] * host.k;
+      for (let p = this; p; p = p.stackRider) span += (p.stackRider ? SEATS.sit[0] : CELL.bh + p.extraOranges * 20) * p.fullK;
+      const halfMax = Math.max(root.half, (CELL.bw * this.fullK) / 2);
+      return span <= space.w * 0.82 && root.y >= barBottom(space) + halfMax + 8 && root.y <= floorY(space) - halfMax - 8;
     }
-    return depth < 5 && seatY - (CELL.bh + top.extraOranges * 20) * top.fullK >= barBottom(space) + 8;
+    if (isBarHangRoot(root)) {
+      let botY = host.y;
+      for (let p = this, h = host; p; h = p, p = p.stackRider) botY += (h === root ? 92 : 88) * hangScale(p);
+      return botY + 12 <= floorY(space) - 24;
+    }
+    let seatY = host.y - (SEATS[host.act] ?? SEATS.sitting)[0] * host.k;
+    for (let p = this; p.stackRider; p = p.stackRider) seatY -= SEATS.sit[0] * p.fullK;
+    return seatY - (CELL.bh + top.extraOranges * 20) * top.fullK >= (root.at === 'bar' ? 4 : barBottom(space) + 8);
   }
-  // 由底座一次向上传播。每一层只加一份相邻层的摆幅差，避免累计成 d*(d+1)/2。
-  syncStackPos(d = 0, sway = 0) {
+  // 由底座一次向上/向内/向下传播。每一层只加一份相邻层的摆幅差，避免累计成 d*(d+1)/2。
+  syncStackPos(d = 0, sway = 0, lift = 0) {
     if (d === 0 && this.stackHost) {
       const base = this.stackRoot();
       if (!base.stackHost) base.syncStackPos();
@@ -1592,38 +2267,110 @@ class Pet {
     }
     const up = this.stackRider;
     if (!up || d >= 4) return;
+    const root = d === 0 ? this : this.stackRoot();
+    const wall = isWallRoot(root), barHang = isBarHangRoot(root);
     if (!d) {
-      if (this.mode !== 'held' && up.stackRider && playfulPhysics()) sway += Math.sin(now * 1.2 + this.i);
-      if (now < windGustUntil) sway += windGustDir * 3.8 * Math.sin((now - windGustStart) * 5.2);
+      if (this.mode === 'held' || this.towerFall) {
+        this.swaySmooth = 0;
+        this.swayClock = now;
+        this.lastSway = sway;
+      } else {
+        const sameTick = this.swayClock === now;
+        const dtSway = this.swayClock > 0 ? clamp(now - this.swayClock, 0, 0.08) : 0.016;
+        this.swayClock = now;
+        let targetSway = 0, omega = 0;
+        if (playfulPhysics()) {
+          const { countScore, topHeavyScore } = towerMetrics(this);
+          const th = Math.min(topHeavyScore, 1.35);
+          if (this.collapseAt > 0) {
+            const rem = Math.max(0, this.collapseAt - now);
+            const warnProg = clamp(1 - rem / 2.8, 0, 1);
+            omega = 2.6 + countScore * 0.85 + th * 0.7 + warnProg * 3.2;
+            const amp = clamp(0.75 + countScore * 0.8 + th * 0.85, 0.75, 2.7) * (1 + warnProg * 0.65);
+            const bias = warnProg * warnProg * 1.4 * (this.collapseDir || this.face || 1);
+            if (!sameTick) this.swayPhase = (this.swayPhase + dtSway * omega) % (Math.PI * 20);
+            const ph = this.swayPhase + this.i * 0.7;
+            targetSway += amp * Math.sin(ph) + (th > 0.2 ? 0.18 * amp * warnProg * Math.sin(ph * 1.6 + 0.9) : 0) + bias;
+          } else if (this.chimeAmp > 0.15) {
+            omega = 3.8;
+            if (!sameTick) this.swayPhase = (this.swayPhase + dtSway * omega) % (Math.PI * 20);
+            targetSway += clamp(this.chimeAmp * 0.72, 0, 6.2) * Math.sin(this.swayPhase + this.i * 0.5);
+          } else if (now < (this.swayUntil || 0) && (up.stackRider || barHang || wall || th > 0.1)) {
+            const env = clamp((this.swayUntil - now) / 1.5, 0, 1);
+            omega = barHang ? 2.8 : (2.0 + countScore * 0.55 + th * 0.45);
+            if (!sameTick) this.swayPhase = (this.swayPhase + dtSway * omega) % (Math.PI * 20);
+            const amp = barHang ? 1.85 : clamp(0.75 + countScore * 0.55 + th * 0.6, 0.75, 2.15);
+            targetSway += env * amp * Math.sin(this.swayPhase + this.i * 0.5);
+          }
+        }
+        if (now < windGustUntil) targetSway += windGustDir * 2.6 * Math.sin((now - windGustStart) * 4.0);
+        targetSway = clamp(targetSway, -5.2, 5.2);
+        if (!sameTick) {
+          const alpha = 1 - Math.exp(-dtSway * 10);
+          this.swaySmooth += (targetSway - this.swaySmooth) * alpha;
+          if (Math.abs(targetSway) < 0.01 && Math.abs(this.swaySmooth) < 0.03) this.swaySmooth = 0;
+        }
+        sway += this.swaySmooth;
+        this.lastSway = sway;
+      }
     }
     const seat = stackSeat(this, up, up.seat);
-    up.x = seat.x + sway * 0.9;
-    up.y = seat.y;
+    if (wall) {
+      up.wallDir = root.wallDir || this.wallDir || -1;
+      up.face = root.face;
+      up.k = up.fullK;
+      up.x = seat.x + sway * 0.32;
+      up.y = seat.y + sway * 0.95 + lift;
+      up.tilt = 0;
+    } else if (barHang) {
+      up.k = hangScale(up);
+      if (up.act !== 'eat' && up.act !== 'lie') up.act = 'cling';
+      up.x = seat.x + sway * 1.12 * (1 + d * 0.16);
+      up.y = seat.y + lift;
+      if (!up.rollUntil) up.tilt = clamp(-sway * (0.85 + d * 0.42), -12, 12);
+    } else {
+      up.k = up.fullK;
+      up.x = seat.x + sway * 0.86 * (1 + d * 0.26);
+      up.y = seat.y + lift;
+      if (!up.rollUntil) up.tilt = clamp(sway * (0.75 + d * 0.42), -15, 15);
+    }
     up.at = this.at; up.id = this.id;
-    if (!up.rollUntil) up.tilt = sway * (d + 1) * 0.8;
-    up.syncStackPos(d + 1, sway);
+    up.syncStackPos(d + 1, sway, lift * 0.85);
   }
   attachToStack(host, manual = false) {
     const carrying = manual && this.mode === 'held' && this.grab?.carryTower;
     if ((this.grab && !carrying) || this.removed || !this.fitsStack(host)) return false;
     if (carrying) this.grab = null; // 松手预览和高度检查结束后再清除端塔标记。
+    this.planSpot = null;
     this.detachHost();
+    const base = host.stackRoot();
+    if (manual && formation && (inFormation(this) || inFormation(host) || inFormation(base))) formation = null;
+    const wall = base.at === 'wall', barHang = isBarHangRoot(base);
     // 先连好两端，再分派弹出的橘子，避免把新底座也派去追。
     host.stackRider = this;
     this.manualStack = manual;
     this.stackStayUntil = now + (manual ? rand(60, 90) : rand(16, 28));
     Object.assign(this, {
-      stackHost: host, mode: 'stack', act: 'sit', since: now, until: this.stackStayUntil,
-      k: this.fullK, back: false, trip: null, then: null, meet: null, goal: undefined, plan: [],
+      stackHost: host, mode: 'stack', act: barHang ? 'cling' : 'sit', since: now, until: this.stackStayUntil,
+      k: barHang ? hangScale(this) : this.fullK, at: base.at, id: base.id,
+      wallDir: wall ? base.wallDir : 0, face: wall ? base.face : this.face,
+      back: false, trip: null, then: null, meet: null, goal: undefined, plan: [],
       chaseToy: null, followTarget: null, vx: 0, v: 0, spinV: 0, tilt: 0, next: 0,
     });
-    host.popHeadOrange();
-    const base = host.stackRoot();
+    base.swayUntil = Math.max(base.swayUntil || 0, now + 2.8);
+    scheduleTowerCollapse(base);
     const tower = base.tower();
     for (let i = 0; i < tower.length; i++) {
       const p = tower[tower.length - 1 - i];
       if (carrying && p.stackHost) p.keepStackSeat();
-      if (p.stackRider && (p.mode === 'rest' || p.mode === 'stack') && p.act !== 'sit' && p.act !== 'eat') {
+      if (p.stackHost) {
+        p.at = base.at; p.id = base.id;
+        p.wallDir = wall ? base.wallDir : 0;
+        if (wall) p.face = base.face;
+        p.k = barHang ? hangScale(p) : p.fullK;
+        if (barHang && p.act !== 'eat') p.act = 'cling';
+      }
+      if (!barHang && p.stackRider && (p.mode === 'rest' || p.mode === 'stack' || p.mode === 'wallcling') && p.act !== 'sit' && p.act !== 'eat') {
         p.act = 'sit'; p.since = now; p.back = false; p.plan.length = 0;
         p.then = p.meet = null; p.rollUntil = p.tilt = 0; p.dreaming = false;
       }
@@ -1632,6 +2379,23 @@ class Pet {
       p.lastDodge = now; p.hoverStart = 0;
     }
     base.syncStackPos();
+    const spireNow = towerTop(base);
+    for (let ti = 0; ti < toys.length; ti++) {
+      if (toys[ti].stackCascade && toys[ti].stackCascade.stackRoot() === base) {
+        toys[ti].stackCascade = spireNow;
+      }
+    }
+    if (barHang) {
+      if (!base.hasOrange && this.hasOrange) {
+        base.restoreOrange();
+        this.hasOrange = false;
+        this.orangeRegrowAt = now + rand(18, 26);
+        spawnFx('crown_pop', base.x, Math.max(8, base.y - base.headH));
+      }
+      this.extraOranges = 0;
+    } else {
+      host.cascadeStackOrange(spireNow);
+    }
     this.onUserSettled(base.at, true);
     for (const p of tower) {
       p.draw();
@@ -1643,29 +2407,102 @@ class Pet {
       const top = tower[tower.length - 1];
       sendPlane({ t: 'tower_beacon', name: top.name, x: Math.round(top.x), y: Math.round(top.headPos().y), layers: tower.length });
     }
-    if (now >= (this.victoryUntil ?? 0)) this.say(any([L('叠高高！', 'Stacked!'), L('视野真好', 'Nice view!')]), 1.6);
+    if (now >= (this.victoryUntil ?? 0)) {
+      const msg = wall
+        ? pickLine('stack_wall', [L('壁虎叠罗汉！', 'Wall-stack acrobat!'), L('人体旗帜稳住！', 'Human flag steady!'), L('横着叠也超稳～', 'Sideways tower!')])
+        : barHang
+          ? pickLine('stack_bar', [L('猴子捞月挂稳啦！', 'Monkey-chain locked in!'), L('水豚风铃 +1 ♪', 'Capy wind-chime +1 ♪'), L('抓紧楼上的小脚丫！', 'Holding onto your paws!')])
+          : tower.length >= 4
+            ? pickLine('stack_high', [L('海拔好高，快摸到天花板啦！', 'Almost touching the ceiling!'), L('高处不胜寒，还好有橘子', 'High altitude, orange steady')])
+            : pickLine('stack_std', [L('叠高高！', 'Stacked!'), L('视野真好', 'Nice view!'), L('稳稳落座～', 'Cozy seat up here~')]);
+      this.say(msg, 1.7);
+    }
     return true;
   }
   keepStackSeat() {
     this.userMoved = false; this.manualStack = true;
-    this.k = this.fullK;
-    this.places = spots(space, this.k);
+    const base = this.stackRoot();
+    this.k = isBarHangRoot(base) ? hangScale(this) : this.fullK;
+    this.places = spots(space, this.fullK);
     this.stackStayUntil = Math.max(this.stackStayUntil, now + rand(60, 90));
     this.lastDodge = now; this.hoverStart = 0;
   }
-  landTower(subTower) {
+  landTower(subTower, dropY = this.y) {
+    const P = phys(), top = barBottom(space), floor = floorY(space);
+    // 1. 轻放至顶栏空位 -> 整串挂成顶栏水豚风铃！
+    const barSpot = !space?.bar?.low && top > 0 && dropY >= space.bar.y && dropY < top + 28
+      && this.places.find(q => q.at === 'bar' && inside(q, this.x, 70));
+    if (barSpot && fitsTowerAt(subTower, barSpot.y, 'bar')) {
+      this.mode = 'rest'; this.act = 'sit'; this.since = now; this.until = now + rand(10, 18);
+      this.plan = []; this.trip = null; this.swayUntil = now + 4.5;
+      this.land(barSpot, clamp(this.x, barSpot.l, barSpot.r));
+      for (let i = 1; i < subTower.length; i++) {
+        const p = subTower[i];
+        p.at = 'bar'; p.id = barSpot.id; p.wallDir = 0; p.act = 'cling'; p.k = hangScale(p);
+        p.extraOranges = 0;
+        p.keepStackSeat();
+      }
+      this.syncStackPos();
+      scheduleTowerCollapse(this);
+      for (let i = 0; i < subTower.length; i++) {
+        const p = subTower[i];
+        p.waveAt = now + i * 0.055; p.waveStrength = 0.16 * Math.pow(0.85, i); p.next = 0;
+        p.draw();
+        if (p.talk) p.updateTalk();
+      }
+      ensureStackZ(this);
+      subTower[subTower.length - 1].say(L('整串挂上顶栏啦！', 'Hung the whole chain on the bar!'));
+      return true;
+    }
+    // 2. 轻放至左右屏幕边沿 -> 整座塔横贴上墙！
+    const edgeMargin = this.half + 32;
+    if (P.wallCling > 0 && (this.x <= edgeMargin || this.x >= space.w - edgeMargin)
+        && this.y > top + 24 && this.y < floor - 24) {
+      const dir = this.x <= edgeMargin ? -1 : 1;
+      const targetY = clamp(this.y - (this.onWall ? 0 : this.headH * 0.5), top + this.half + 14, floor - this.half - 14);
+      if (fitsTowerAt(subTower, targetY, 'wall')) {
+        Object.assign(this, {
+          mode: 'wallcling', act: 'sit', at: 'wall', id: dir < 0 ? 'L' : 'R',
+          x: this.wallX(dir), y: targetY, k: this.fullK, wallDir: dir, face: dir < 0 ? -1 : 1,
+          vx: 0, v: 0, trip: null, then: null, meet: null, plan: [], since: now, until: now + rand(8, 16), back: false,
+          swayUntil: now + 4.5,
+        });
+        this.onUserSettled('wall', true);
+        for (let i = 1; i < subTower.length; i++) {
+          const p = subTower[i];
+          p.at = 'wall'; p.id = this.id; p.wallDir = dir; p.face = this.face; p.act = 'sit'; p.k = p.fullK;
+          p.keepStackSeat();
+        }
+        this.syncStackPos();
+        for (let i = 0; i < subTower.length; i++) {
+          const p = subTower[i];
+          p.waveAt = now + i * 0.055; p.waveStrength = 0.16 * Math.pow(0.85, i); p.next = 0;
+          p.draw();
+          if (p.talk) p.updateTalk();
+        }
+        ensureStackZ(this);
+        subTower[subTower.length - 1].say(L('整座爬墙搬家！', 'Wall-tower relocated!'));
+        return true;
+      }
+    }
+    // 3. 常规地面 / Dock / 窗顶立正落塔
     let spot, distance = Infinity;
     for (const q of this.places) {
-      if (!stackSurface(q.at) || !inside(q, this.x, 28) || q.y < this.y - 56 || q.y > this.y + 135) continue;
+      if (!flatSurface(q.at) || !inside(q, this.x, 28) || q.y < this.y - 56 || q.y > this.y + 72) continue;
       const d = this.away(q);
       if (d < distance) { spot = q; distance = d; }
     }
-    if (!spot || !fitsTowerAt(subTower, spot.y)) return false;
+    if (!spot || !fitsTowerAt(subTower, spot.y, spot.at)) return false;
     this.mode = 'rest'; this.act = 'sit'; this.since = now; this.until = now + rand(8, 14);
-    this.plan = []; this.trip = null;
+    this.plan = []; this.trip = null; this.wallDir = 0; this.swayUntil = now + 4.5;
     this.land(spot, this.x);
-    for (let i = 1; i < subTower.length; i++) subTower[i].keepStackSeat();
+    for (let i = 1; i < subTower.length; i++) {
+      const p = subTower[i];
+      p.at = spot.at; p.id = spot.id; p.wallDir = 0; p.act = 'sit'; p.k = p.fullK;
+      p.keepStackSeat();
+    }
     this.syncStackPos();
+    scheduleTowerCollapse(this);
     for (let i = 0; i < subTower.length; i++) {
       const p = subTower[i];
       p.waveAt = now + i * 0.055; p.waveStrength = 0.16 * Math.pow(0.85, i); p.next = 0;
@@ -1706,6 +2543,59 @@ class Pet {
     this.extraOranges--;
     return true;
   }
+  /** 叠罗汉时被压住的橘子不再白白掉地上，而是顺势高抛传给塔尖接成 3D 橘子皇冠或头球传出 */
+  cascadeStackOrange(spire) {
+    const count = Number(this.hasOrange) + this.extraOranges;
+    if (!count) return;
+    this.hasOrange = false; this.extraOranges = 0;
+    this.orangeRegrowAt = now + rand(18, 26);
+    if (!playfulPhysics()) return;
+    if (this.at === 'bar' || spire?.at === 'bar') {
+      if (spire && spire !== this && !spire.removed) {
+        const sh = spire.headPos();
+        if (!spire.hasOrange) {
+          spire.restoreOrange();
+          spawnFx('crown_pop', sh.x, Math.max(8, sh.y));
+        } else if (spire.extraOranges < 2 && sh.y - (spire.extraOranges + 1) * 20 * spire.k >= 6) {
+          spire.extraOranges++;
+          spire.crownSettleAt = now + 0.85;
+          spawnFx('crown_pop', sh.x, Math.max(8, sh.y - spire.extraOranges * 18 * spire.k));
+        }
+      }
+      return;
+    }
+    if (!spire || spire === this || spire.removed) {
+      const pos = this.fruitPos(this.cell(), 0);
+      const spawned = spawnOrange(pos.x, pos.y, this.face * rand(210, 310), -rand(320, 480));
+      if (spawned) spawned.poppedBy = this;
+      spawnFx('crown_pop', pos.x, pos.y);
+      assignOranges(false);
+      return;
+    }
+    const n = this.cell(), wall = spire.onWall;
+    const sh = spire.headPos();
+    for (let i = 0; i < Math.min(count, maxToys()); i++) {
+      const pos = this.fruitPos(n, i);
+      if (i === 0) {
+        const dur = clamp(0.46 + spire.stackDepth() * 0.055, 0.48, 0.72);
+        const targetX = sh.x + (wall ? -spire.wallDir * 6 : 0);
+        const targetY = sh.y - (wall ? 0 : 12);
+        const vx = clamp((targetX - pos.x) / dur, -780, 780);
+        const vy = clamp((targetY - pos.y - 0.5 * 2100 * dur * dur) / dur, -1350, -340);
+        const spawned = spawnOrange(pos.x, pos.y, vx, vy);
+        if (spawned) {
+          spawned.poppedBy = this;
+          spawned.stackCascade = spire;
+        }
+        spawnFx('crown_pop', pos.x, pos.y);
+      } else {
+        const dir = i % 2 ? -this.face : this.face;
+        const spawned = spawnOrange(pos.x, pos.y, dir * rand(220, 320), -rand(340, 500));
+        if (spawned) spawned.poppedBy = this;
+      }
+    }
+    assignOranges(false);
+  }
   popHeadOrange(vxHint = 0) {
     const count = Number(this.hasOrange) + this.extraOranges;
     if (!count) return;
@@ -1721,6 +2611,30 @@ class Pet {
       if (!i) spawnFx('crown_pop', pos.x, pos.y);
     }
     assignOranges(false);
+  }
+  flingHeadOrange(vx = 0, vy = 0) {
+    if (!playfulPhysics() || (!this.hasOrange && !this.extraOranges)) return false;
+    const useExtra = this.extraOranges > 0;
+    const level = useExtra ? this.extraOranges : 0;
+    const pos = this.fruitPos(this.cell(), level);
+    const dir = Math.sign(vx) || this.face;
+    const ovx = clamp(vx * 0.62 + dir * rand(85, 155), -1850, 1850);
+    const ovy = clamp(vy * 0.52 - rand(150, 260), -1650, 1150);
+    const spawned = spawnOrange(pos.x, pos.y, ovx, ovy);
+    if (!spawned) return false;
+    if (useExtra) this.extraOranges--;
+    else { this.hasOrange = false; this.orangeRegrowAt = now + rand(18, 26); }
+    spawned.poppedBy = this;
+    spawned.flicked = true;
+    spawnFx('crown_pop', pos.x, pos.y);
+    this.squash(0.94, 1.07);
+    this.next = 0;
+    assignOranges(false, this);
+    if (now >= (this.nextFlingSayAt || 0)) {
+      this.nextFlingSayAt = now + 1.6;
+      this.say(pickLine('orange_fling', [L('橘子甩飞啦！', 'My orange flew off!'), L('慢点慢点，橘子跟不上啦！', 'Slow down, lost my orange!'), L('芜湖～橘子发射！', 'Orange launched!')]), 1.4);
+    }
+    return true;
   }
   restoreOrange() {
     this.hasOrange = true; this.orangeRegrowAt = 0; this.next = 0;
@@ -1745,6 +2659,7 @@ class Pet {
   detachHost() {
     this.manualStack = false; this.stackStayUntil = 0;
     if (this.stackHost) {
+      const root = this.stackRoot();
       if (this.stackHost.stackRider === this) {
         this.stackHost.stackRider = null;
         this.stackHost.next = 0;
@@ -1752,9 +2667,11 @@ class Pet {
       }
       this.stackHost = null;
       this.tilt = 0; this.waveAt = 0;
+      scheduleTowerCollapse(root);
     }
   }
   scatterRiders(vx = 0, level = 1) {
+    this.towerFall = false;
     const r = this.stackRider;
     if (!r || level > 4) return;
     this.shakeOffHat();
@@ -1769,6 +2686,8 @@ class Pet {
 
   // ----- 动作排队 -----
   play(...plan) {
+    this.planSpot = null;
+    this.towerFall = false;
     this.detachHost();
     this.mode = 'rest'; this.trip = this.followTarget = null;
     this.goal = undefined; this.tilt = 0; this.plan = plan;
@@ -1778,6 +2697,9 @@ class Pet {
     const [name, secs, back, flip] = this.plan.shift();
     if (flip) this.face = -this.face;
     Object.assign(this, { act: name, since: now, back: !!back, until: now + (secs ?? ACTS[name][1] / ACTS[name][2]) });
+    if ((name === 'idle' || name === 'sit') && !this.plan.length && this.here && now - this.lastSepAt > 0.2) {
+      if (this.separateFromMates(this.here)) return;
+    }
     if (name === 'sleep') {
       this.nextZzz = now + 2.2;
       const buddy = on('creative') && this.mates(this).find(p => p.act === 'sleep' && p.mode === 'rest'
@@ -1828,23 +2750,27 @@ class Pet {
     return this.free(list).slice().sort((a, b) => this.away(a) - this.away(b))[0];
   }
   free(v) {
-    const f = v.filter(p => { const m = this.mates(p).map(o => o.goal ?? o.x).filter(x => inside(p, x, 20)).length, w = CELL.bw * p.k; return !m || p.r - p.l > m * w * 1.6; });
+    const f = v.filter(p => {
+      let m = 0;
+      for (let i = 0; i < pets.length; i++) {
+        const mx = this.matePos(pets[i], p);
+        if (mx != null && inside(p, mx, 20)) m++;
+      }
+      const w = CELL.bw * p.k;
+      return !m || p.r - p.l >= (m + 1) * w * (p.at === 'bar' ? 1.16 : 1.45);
+    });
     return f.length ? f : v;
   }
   room(p, want) {
-    let best = null;
-    for (let i = 0; i < 10; i++) {
-      const x = i || want == null ? rand(p.l, p.r) : clamp(want, p.l, p.r);
-      const gap = Math.min(999, ...this.mates(p).map(o => Math.abs((o.goal ?? o.x) - x) - o.half - (CELL.bw * p.k) / 2));
-      if (gap >= 0) return x;
-      if (!best || gap > best[1]) best = [x, gap];
-    }
-    return best[0];
+    return this.spotSlot(p, want != null ? want : rand(p.l, p.r));
   }
   go(p, x, fast = false, keepChase = false, direct = false) {
+    this.planSpot = null;
+    this.planWall = null;
     this.then = null;
     this.followTarget = null;
-    x = clamp(x ?? this.room(p), p.l, p.r);
+    if (!keepChase) x = this.spotSlot(p, x, x == null || p.at === 'bar' ? 1.08 : 1.02);
+    else x = clamp(x ?? this.room(p), p.l, p.r);
     if (!keepChase) this.chaseToy = null;
     // 仅刚启动或从全屏恢复（mode === 'gone'）时原地柔和浮现，可见状态下绝不原地消失瞬移
     if (this.mode === 'gone') {
@@ -1876,21 +2802,24 @@ class Pet {
       if (Math.abs(edgeX - this.x) > 65) {
         const targetAt = p.at, targetId = p.id, finalX = x;
         this.walk(edgeX, true, () => {
+          this.planSpot = null;
           this.places = spots(space, this.fullK);
           const toy = keepChase && this.chaseToy && toys.includes(this.chaseToy) ? this.chaseToy : null;
           const nextP = toy ? this.toySpot(toy) : (this.places.find(q => q.at === targetAt && q.id === targetId && inside(q, finalX, 20)) ?? this.places.find(q => q.at === targetAt) ?? this.nearest());
           if (!nextP) return this.settle();
-          const tx = toy ? clamp(toy.x, nextP.l, nextP.r) : clamp(finalX, nextP.l, nextP.r);
+          const tx = toy ? clamp(toy.x, nextP.l, nextP.r) : this.spotSlot(nextP, finalX);
           this.go(nextP, tx, false, !!toy, true);
         });
+        // 必须在 walk 之后写预约位，避免 walk 内部 turn -> play 清空刚设置的 planSpot
+        this.planSpot = { at: p.at, id: p.id, y: p.y, x: finalX, k: p.k };
         return;
       }
     }
     this.detachHost();
     this.scatterRiders();
     if (fromWall) { this.x = from.x; this.y = from.y; }
-    // 如果目标平面本身很宽且目标点在远处，先跳到离自己更近的落点，落地后再跑过去
-    const hopX = (p.at !== 'bar' && Math.abs(x - from.x) > 620) ? clamp(from.x, p.l, p.r) : x;
+    // 如果目标平面本身很宽且目标点在远处，先跳到离自己更近的非重叠落点，落地后再跑过去
+    const hopX = (p.at !== 'bar' && Math.abs(x - from.x) > 620) ? this.spotSlot(p, clamp(from.x, p.l, p.r), 1.02) : x;
     const runAfter = Math.abs(x - hopX) > 45 ? x : null;
     const to = { x: hopX, y: p.y }, far = Math.abs(to.x - from.x), dy = Math.abs(to.y - from.y);
     const lift = clamp(24 + far * 0.08, 24, 90);
@@ -1901,6 +2830,11 @@ class Pet {
     Object.assign(this, { mode: 'hop', act: 'crouch', since: now, back: false, plan: [], goal: hopX });
   }
   tumble(vx = 0, vy = 0, manual = false) {
+    this.dismissIdleTalk();
+    this.planSpot = null;
+    this.planWall = null;
+    this.chimney = null;
+    this.towerFall = false;
     this.disbanding = false;
     this.ledge = this.winAnchor = null;
     this.shakeOffHat();
@@ -1920,6 +2854,56 @@ class Pet {
     });
     this.winBroken.clear();
     if (Math.abs(vx) > 80 || Math.abs(vy) > 120) this.say(any([L('哇啊——', 'Whoa!'), L('欸欸欸', 'Eep!')]), 1.1);
+  }
+  dropTower(vx = 0, vy = 0, manual = false) {
+    if (!this.stackRider) return this.tumble(vx, vy, manual);
+    this.planSpot = null;
+    this.disbanding = false;
+    this.ledge = this.winAnchor = null;
+    this.shakeOffHat();
+    this.followTarget = null; this.next = 0; this.waveAt = 0;
+    this.tilt = this.spinV = 0;
+    this.bowlingChain = this.chainUntil = 0;
+    this.towerFall = true;
+    this.wallDir = 0;
+    this.userMoved = manual;
+    Object.assign(this, {
+      mode: 'fall', act: 'held', at: null, id: undefined, trip: null, then: null, meet: null, chaseToy: null,
+      plan: [], goal: undefined, k: this.fullK, vx, v: vy, since: now, back: false, bounces: 0, maxImpactV: 0, barBroken: false,
+    });
+    this.winBroken.clear();
+    for (let up = this.stackRider; up; up = up.stackRider) {
+      up.at = null; up.id = undefined; up.wallDir = 0; up.act = 'sit'; up.k = up.fullK;
+      up.userMoved = false; up.hoverStart = 0; up.lastDodge = now;
+    }
+    this.drawRiders(true);
+    ensureStackZ(this);
+  }
+  finishTowerLand(spot, impact = 0) {
+    this.towerFall = false;
+    this.mode = 'rest'; this.act = 'sit'; this.since = now; this.until = now + rand(8, 14);
+    this.plan = []; this.trip = null; this.wallDir = 0;
+    this.vx = this.v = this.tilt = this.spinV = 0;
+    this.swayUntil = now + 4.5;
+    this.land(spot, clamp(this.x, spot.l, spot.r));
+    const subTower = this.tower();
+    for (let i = 1; i < subTower.length; i++) {
+      const p = subTower[i];
+      p.at = spot.at; p.id = spot.id; p.wallDir = 0; p.act = 'sit'; p.k = p.fullK;
+      p.keepStackSeat();
+    }
+    this.syncStackPos();
+    const sq = clamp(0.14 + impact / 7500, 0.14, 0.25);
+    for (let i = 0; i < subTower.length; i++) {
+      const p = subTower[i];
+      p.waveAt = now + i * 0.045; p.waveStrength = sq * Math.pow(0.84, i); p.next = 0;
+      p.draw();
+      if (p.talk) p.updateTalk();
+    }
+    ensureStackZ(this);
+    if (impact > 360) {
+      subTower[subTower.length - 1].say(pickLine('tower_land', [L('整座稳稳落地！', 'Whole tower stuck the landing!'), L('下盘超稳，没散架！', 'Rock-solid base, still stacked!'), L('咚～叠罗汉安全着陆！', 'Bouncy tower touchdown!')]), 1.6);
+    }
   }
   walk(x, run, after = null, carry = false) {
     this.detachHost();
@@ -1957,15 +2941,19 @@ class Pet {
 
   /** 由排队逻辑逐只发起，落地重新验证，绝不在空中虚构支撑面。 */
   tryStack(host, manual = false) {
-    if (this.grab || this.userMoved || !['rest', 'walk'].includes(this.mode) || !this.fitsStack(host)) return false;
-    const from = { x: this.x, y: this.y };
-    this.face = host.x < from.x ? -1 : 1;
+    if (this.grab || this.userMoved || !['rest', 'walk', 'wallcling'].includes(this.mode) || !this.fitsStack(host)) return false;
+    const fromWall = this.onWall;
+    const from = fromWall
+      ? { x: this.wallDir < 0 ? this.half : space.w - this.half, y: this.y + this.headH * 0.5 }
+      : { x: this.x, y: this.y };
+    const base = host.stackRoot(), barHang = isBarHangRoot(base), wall = base.at === 'wall';
+    this.face = wall ? base.face : (host.x < from.x ? -1 : 1);
     const to = stackSeat(host, this);
     const far = Math.abs(to.x - from.x);
     this.then = null; this.next = 0;
-    const room = Math.min(from.y, to.y) - this.headH - barBottom(space) - 4;
-    const h = jumpH(from.y, to.y, clamp(26 + far * 0.07, 0, Math.max(0, Math.min(68, room))));
-    this.trip = { from, to, h, stackTarget: host, manual, k: this.k, p: { at: host.at, id: host.id, k: this.fullK },
+    const room = Math.min(from.y, to.y) - this.headH - (barHang ? 4 : barBottom(space) + 4);
+    const h = barHang ? Math.min(26, Math.max(8, room)) : jumpH(from.y, to.y, clamp(26 + far * 0.07, 0, Math.max(0, Math.min(68, room))));
+    this.trip = { from, to, h, stackTarget: host, manual, k: this.k, p: { at: base.at, id: base.id, k: barHang ? hangScale(this) : this.fullK },
       t: now + 0.1, dur: clamp(0.36 + Math.hypot(far, to.y - from.y) / 1100, 0.38, 0.85) };
     Object.assign(this, { mode: 'hop', act: 'crouch', since: now, back: false, plan: [], goal: host.x, chaseToy: null });
     return true;
@@ -1973,19 +2961,76 @@ class Pet {
 
   /** 侧壁贴边 X 坐标（90° 侧身踩墙模式下代表四只脚踩在左右屏边的位置） */
   wallX(dir) { return dir < 0 ? 0 : space.w; }
-  /** 是否处于 90° 侧身踩墙状态 */
-  get onWall() { return this.mode === 'wallcling' || this.mode === 'wallclimb' || this.mode === 'wallslide'; }
+  /** 是否处于 90° 侧身踩墙状态（含侧壁横排叠罗汉及整座侧壁端塔） */
+  get onWall() {
+    return this.mode === 'wallcling' || this.mode === 'wallclimb' || this.mode === 'wallslide'
+      || (this.mode === 'stack' && isWallRoot(this.stackRoot()))
+      || (this.mode === 'held' && !!this.grab?.carryTower && this.grab.carryZone === 'wall');
+  }
+
+  /** 在左右屏壁寻找不与已贴墙/爬墙/滑墙/预约同伴重叠的竖直槽位 */
+  wallSlot(dir, wantY, gapMul = 1.08) {
+    const minY = barBottom(space) + this.half + 28, maxY = floorY(space) - this.half - 16;
+    const base = clamp(wantY ?? (minY + maxY) * 0.5, minY, maxY);
+    const occ = [];
+    for (let i = 0; i < pets.length; i++) {
+      const o = pets[i];
+      if (o === this || o.removed || o.mode === 'gone' || o.mode === 'held' || o.stackHost) continue;
+      if ((o.mode === 'wallcling' || o.mode === 'wallclimb') && o.wallDir === dir) {
+        occ.push([o.y, o.half]);
+        if (o.mode === 'wallclimb' && Number.isFinite(o.wallGoalY) && Math.abs(o.wallGoalY - o.y) > 8) occ.push([o.wallGoalY, o.half]);
+      } else if (o.mode === 'wallslide' && o.wallDir === dir && o.wallStopY > 0) {
+        occ.push([o.wallStopY, o.half]);
+      } else if (o.trip?.wallTarget?.dir === dir) {
+        occ.push([o.trip.wallTarget.goalY, (CELL.bw * o.fullK) / 2]);
+      } else if (o.planWall?.dir === dir) {
+        occ.push([o.planWall.y, (CELL.bw * o.fullK) / 2]);
+      }
+    }
+    if (!occ.length) return base;
+    const clearance = y => {
+      let minC = Infinity;
+      for (let i = 0; i < occ.length; i++) {
+        const c = Math.abs(y - occ[i][0]) - (this.half + occ[i][1]) * gapMul;
+        if (c < minC) minC = c;
+      }
+      return minC;
+    };
+    const c0 = clearance(base);
+    if (c0 >= 0) return base;
+    let bestY = base, bestC = c0;
+    const step = Math.max(10, this.half * 0.55);
+    const maxK = Math.ceil(Math.max(base - minY, maxY - base) / step) + 1;
+    for (let k = 1; k <= maxK; k++) {
+      const off = k * step;
+      for (const sgn of [-1, 1]) {
+        const cand = base + sgn * off;
+        if (cand < minY - 0.5 || cand > maxY + 0.5) continue;
+        const cy = clamp(cand, minY, maxY);
+        const c = clearance(cy);
+        if (c >= 0) return cy;
+        if (c > bestC) { bestC = c; bestY = cy; }
+      }
+    }
+    for (const edge of [minY, maxY]) {
+      const c = clearance(edge);
+      if (c > bestC) { bestC = c; bestY = edge; }
+    }
+    return bestY;
+  }
 
   /** 抱住/站稳左右侧屏壁（左墙 +90° / 右墙 270°，四脚平贴屏壁、头朝上） */
   clingWall(dir, say = true) {
+    this.planSpot = null;
+    this.planWall = null;
     this.detachHost();
     this.scatterRiders();
-    const minY = barBottom(space) + this.half + 14, maxY = floorY(space) - this.half - 14;
+    const cy = this.wallSlot(dir, this.y, 1.06);
     Object.assign(this, {
       mode: 'wallcling', act: any(['sit', 'idle']), at: 'wall', id: dir < 0 ? 'L' : 'R',
-      x: this.wallX(dir), y: clamp(this.y, minY, maxY), k: this.fullK,
+      x: this.wallX(dir), y: cy, k: this.fullK,
       vx: 0, v: 0, wallDir: dir, face: dir < 0 ? -1 : 1, trip: null, then: null, meet: null, plan: [],
-      since: now, until: now + rand(2.4, 5.4), back: false,
+      since: now, until: now + rand(2.4, 5.4), back: false, towerFall: false,
     });
     this.squash(1.08, 0.92);
     if (say && !(this.userMoved && pinZone() !== 'free' && pinZone() !== 'wall')) this.say(any([L('贴住了', 'Stuck on'), L('抓稳啦', 'Got a grip'), L('壁虎巴拉', 'Gecko mode')]), 1.4);
@@ -1995,16 +3040,19 @@ class Pet {
   /** 沿左右屏壁顺重力头朝上向下滑动（绝不倒立头朝下） */
   slideDownWall(dir, targetY, say = false) {
     if (!space) return;
+    this.planSpot = null;
+    this.planWall = null;
     this.detachHost();
     this.scatterRiders();
     const pinnedWall = pinZone() === 'wall';
     const minY = barBottom(space) + this.half + 10, maxY = floorY(space) - (pinnedWall ? this.half + 16 : this.half * 0.5);
-    const stopY = clamp(targetY ?? maxY, minY, maxY);
-    const toFloor = !pinnedWall && stopY >= maxY - 14;
+    const rawStop = clamp(targetY ?? maxY, minY, maxY);
+    const toFloor = !pinnedWall && rawStop >= maxY - 14;
+    const stopY = toFloor ? 0 : this.wallSlot(dir, rawStop, 1.06);
     Object.assign(this, {
       mode: 'wallslide', act: 'crouch', at: 'wall', id: dir < 0 ? 'L' : 'R',
       x: this.wallX(dir), y: clamp(this.y, minY, maxY), k: this.fullK,
-      vx: 0, v: 135, wallDir: dir, wallDecel: 0, wallStopY: toFloor ? 0 : stopY,
+      vx: 0, v: 135, wallDir: dir, wallDecel: 0, wallStopY: stopY,
       wallEnd: now + 3.2, wallCatch: !toFloor, face: dir < 0 ? -1 : 1,
       trip: null, then: null, meet: null, plan: [], since: now, back: false,
     });
@@ -2014,8 +3062,11 @@ class Pet {
   /** 沿左右屏壁往上爬（始终头朝上；目标在下方时自动转重力下滑） */
   climbWall(dir, targetY) {
     if (!space) return;
+    this.planSpot = null;
+    this.planWall = null;
     const minY = barBottom(space) + this.half + 10, maxY = floorY(space) - this.half * 0.7;
-    const goalY = clamp(targetY ?? rand(minY + 30, maxY - 120), minY, maxY);
+    const toBar = targetY != null && targetY <= barBottom(space) + this.half + 20;
+    const goalY = toBar ? clamp(targetY, minY, maxY) : this.wallSlot(dir, clamp(targetY ?? rand(minY + 30, maxY - 120), minY, maxY), 1.06);
     if (goalY > this.y + 18) return this.slideDownWall(dir, goalY, false);
     this.detachHost();
     this.scatterRiders();
@@ -2032,25 +3083,30 @@ class Pet {
   /** 跳向左右侧屏壁再开爬（杜绝跨屏瞬移到墙边） */
   hopToWall(dir, goalY, direct = false) {
     if (!space || this.mode === 'gone') return;
-    if (this.onWall && this.wallDir === dir) return this.climbWall(dir, goalY);
+    const slotY = this.wallSlot(dir, goalY, 1.06);
+    if (this.onWall && this.wallDir === dir) return this.climbWall(dir, slotY);
     this.places = spots(space, this.fullK);
     const edgeTargetX = dir < 0 ? this.half : space.w - this.half;
     const cur = !direct && !this.onWall ? this.here : null;
     if (cur && cur.at === 'floor' && ((dir < 0 && cur.l <= this.half + 32) || (dir > 0 && cur.r >= space.w - this.half - 32))) {
       this.walk(dir < 0 ? cur.l : cur.r, true, () => {
+        this.planWall = null;
         const edge = dir < 0 ? this.half : space.w - this.half;
-        if (Math.abs(edge - this.x) < 38) this.climbWall(dir, goalY);
-        else this.hopToWall(dir, goalY, true);
+        if (Math.abs(edge - this.x) < 38) this.climbWall(dir, slotY);
+        else this.hopToWall(dir, slotY, true);
       });
+      this.planWall = { dir, y: slotY };
       return;
     }
     if (cur && cur.at !== 'bar' && Math.abs(edgeTargetX - this.x) > 460) {
       const edgeX = clamp(edgeTargetX, cur.l, cur.r);
       if (Math.abs(edgeX - this.x) > 65) {
-        this.walk(edgeX, true, () => this.hopToWall(dir, goalY, true));
+        this.walk(edgeX, true, () => { this.planWall = null; this.hopToWall(dir, slotY, true); });
+        this.planWall = { dir, y: slotY };
         return;
       }
     }
+    this.planWall = null;
     this.detachHost();
     this.scatterRiders();
     const fromWall = this.onWall;
@@ -2064,7 +3120,7 @@ class Pet {
     const h = jumpH(from.y, to.y, clamp(28 + far * 0.08, 28, 90));
     const dur = clamp(0.38 + Math.hypot(far, dy) / 1150, 0.40, 0.92);
     if (far > 4) this.face = to.x < from.x ? -1 : 1;
-    this.trip = { from, to, h, p: { at: 'wall', id: dir < 0 ? 'L' : 'R', y: startY, l: edgeTargetX, r: edgeTargetX, k: this.fullK }, k: this.k, t: now + 0.12, dur, wallTarget: { dir, goalY } };
+    this.trip = { from, to, h, p: { at: 'wall', id: dir < 0 ? 'L' : 'R', y: startY, l: edgeTargetX, r: edgeTargetX, k: this.fullK }, k: this.k, t: now + 0.12, dur, wallTarget: { dir, goalY: slotY } };
     Object.assign(this, { mode: 'hop', act: 'crouch', since: now, back: false, plan: [], goal: edgeTargetX, chaseToy: null });
   }
 
@@ -2105,6 +3161,8 @@ class Pet {
     if (!target) return false;
     const pinned = pinZone();
     if (respectPin && pinned !== 'free' && (this.at !== pinned || target.at !== pinned)) return false;
+    this.dismissIdleTalk();
+    this.planSpot = null;
     this.chaseToy = toy;
     this.followTarget = null;
     this.next = 0;
@@ -2139,7 +3197,12 @@ class Pet {
     if (dir > 0 && rightRoom < step * 0.65 && leftRoom > rightRoom) dir = -1;
     const tx = clamp(this.x + dir * step, p.l, p.r);
     if (Math.abs(tx - this.x) > 50) {
-      this.say(any([L('借过借过', 'Excuse me'), L('我挪开点', 'Scooting over'), L('不挡你', "Outta your way")]), 1.4);
+      this.say(pickLine('dodge_move', [
+        L('给你腾个位置～', 'Making room for your cursor~'),
+        L('不挡你点东西啦', "Won't block your clicks"),
+        L('默默挪去旁边蹲着', 'Scooting aside quietly'),
+        L('工作优先，我靠边站', 'Work first, stepping aside'),
+      ]), 1.4, 'chill');
       this.detachHost();
       this.scatterRiders();
       this.face = tx < this.x ? -1 : 1;
@@ -2150,7 +3213,7 @@ class Pet {
         ? this.places.find(q => q !== p && q.at === pinned)
         : this.places.find(q => q.at === 'bar');
       if (alt) {
-        this.say(alt.at === 'bar' ? L('我去顶栏躲一下', 'Up to the bar') : L('换个边躲一下', 'Hopping over'), 1.5);
+        this.say(alt.at === 'bar' ? L('下面忙，我回顶栏待着', 'Busy down here, heading to the bar') : L('换个边不挡你～', 'Hopping to the other side~'), 1.5, 'chill');
         this.go(alt);
       }
     }
@@ -2158,14 +3221,21 @@ class Pet {
 
   settle() {
     this.places = spots(space, this.fullK, this.userMoved);
-    if (this.mode === 'held' || (this.stackHost && this.stackRoot().grab?.carryTower)) return;
+    if (this.mode === 'held' || (this.stackHost && (this.stackRoot().grab?.carryTower || this.stackRoot().towerFall))) return;
     if (!space || space.full) {
       this.detachHost();
       this.scatterRiders();
       Object.assign(this, { mode: 'gone', at: null, trip: null, grab: null, userMoved: false, then: null, stackPreview: false });
       return;
     }
-    if (this.mode === 'fall' || this.mode === 'slide' || this.mode === 'wallslide') return;
+    if (this.mode === 'fall' || this.mode === 'slide' || this.mode === 'wallslide' || this.mode === 'coyote') return;
+    if (this.mode === 'chimney') {
+      const ch = this.chimney && findChimney(this.x, this.y, this.fullK);
+      if (!ch) { this.chimney = null; return this.enterCoyote(0); }
+      this.chimney = ch;
+      this.x = ch.cx;
+      return;
+    }
     if (this.mode === 'ledge') {
       const ledge = this.ledge;
       if (!ledge || !space.windows.some(w => w.id === ledge.id)) return this.tumble();
@@ -2190,17 +3260,35 @@ class Pet {
     }
     if (this.at === 'win' && !this.trip && this.mode !== 'stack') {
       const win = space.windows.find(w => w.id === this.id);
-      if (!win) return this.tumble();
+      if (!win) return this.enterCoyote(0);
       const anchor = this.winAnchor?.id === win.id ? this.winAnchor : win;
       const dx = win.x - anchor.x, dy = win.y - anchor.y, dist = Math.hypot(dx, dy);
       this.winAnchor = { id: win.id, x: win.x, y: win.y };
       const nx = this.x + dx;
       const q = dist <= 180 && this.places.find(q => q.at === 'win' && q.id === win.id
         && Math.abs(q.y - win.y) < 3 && inside(q, nx, 6));
-      if (!q) return this.tumble(clamp(dx * 2.5, -460, 460), 0);
+      if (!q) return this.enterCoyote(clamp(dx * 2.5, -460, 460));
       this.x = clamp(nx, q.l, q.r); this.y = q.y; this.k = q.k;
       if (this.mode === 'walk') this.goal = clamp(this.goal + dx, q.l, q.r);
       if (this.stackRider) this.syncStackPos();
+      // 摇晃窗口冲浪：连续 3 次反向急晃先甩橘，5 次直接震下窗顶
+      if (playfulPhysics() && Math.abs(dx) >= 16) {
+        const ws = this.winShake;
+        while (ws.length && now - ws[0].t > 0.75) ws.shift();
+        const wDir = Math.sign(dx);
+        if (!ws.length || ws[ws.length - 1].dir !== wDir) ws.push({ dir: wDir, t: now });
+        if (ws.length === 3 && (this.hasOrange || this.extraOranges)) {
+          this.flingHeadOrange(dx * 15, -200);
+          this.squash(1.12, 0.89);
+          this.say(L('别晃窗口啦，橘子飞咯！', 'Stop shaking the window, my orange!'), 1.5, 'oops');
+        } else if (ws.length >= 5) {
+          ws.length = 0;
+          spawnFx('dizzy', this.x, this.y - this.headH - 8);
+          this.say(L('窗口地震啦——站不稳咯！', 'Window earthquake—falling off!'), 1.5, 'oops');
+          const vxOut = clamp(dx * 8, -620, 620);
+          return this.stackRider ? this.dropTower(vxOut, -220) : this.tumble(vxOut, -220);
+        }
+      }
       if (dist > 0.5 && on('creative') && now - this.lastWinRideSay > 10) {
         this.lastWinRideSay = now;
         this.say(any([L('搭顺风窗咯～', 'Window ride~'), L('免费观光电梯！', 'Free elevator ride!')]));
@@ -2260,6 +3348,7 @@ class Pet {
       if (Math.abs(p.y - this.y) > 14) return this.go(p, this.x, true, keep);
       this.land(p, this.x);
       if (this.mode === 'walk') this.goal = clamp(this.goal, p.l, p.r);
+      else if (this.mode === 'rest' && now - this.lastSepAt > 0.4) this.separateFromMates(p);
       return;
     }
     const n = this.nearest(), x = clamp(this.x, n.l, n.r);
@@ -2273,12 +3362,17 @@ class Pet {
   }
 
   decide() {
-    if (this.stackHost && this.stackRoot().grab?.carryTower) { this.until = now + 0.3; return; }
+    if (this.stackHost && (this.stackRoot().grab?.carryTower || this.stackRoot().towerFall)) { this.until = now + 0.3; return; }
     if (this.manualStack && now < this.until) return;
     if (this.mode === 'stack' && this.stackHost?.canHost(this)) {
       // 临时吃东西、抖毛等动作会改写 until，坐稳时间单独保留。
       const stay = Math.max(this.stackStayUntil, this.paperHatUntil, this.stackRoot().paperHatUntil);
-      if (now < stay) { this.act = 'sit'; this.since = now; this.until = stay; return; }
+      if (now < stay) {
+        this.act = isBarHangRoot(this.stackRoot()) ? 'cling' : 'sit';
+        this.since = now;
+        this.until = stay;
+        return;
+      }
     }
     if (this.grab || this.lureToy || inFormation(this) || this.stackPreview
         || toys.some(t => t.grab?.base === this.stackRoot())) { this.until = now + 0.3; return; }
@@ -2286,25 +3380,46 @@ class Pet {
     const pinned = pinZone();
     if (this.mode === 'stack') {
       if (!this.stackHost || !this.stackHost.canHost(this) || (!this.stackRider && Math.random() < 0.25)) {
+        const wasBar = this.at === 'bar' || isBarHangRoot(this.stackRoot());
         this.detachHost();
         if (pinned === 'wall') return this.send('wall', true);
+        const barSpots = wasBar && (pinned === 'free' || pinned === 'bar') ? this.places.filter(q => q.at === 'bar') : [];
         const pinSpots = pinned !== 'free' ? this.places.filter(q => q.at === pinned) : [];
-        const fl = (pinSpots.length ? any(this.free(pinSpots)) : null) ?? this.nearest(true);
+        const fl = (barSpots.length ? any(this.free(barSpots)) : null)
+          ?? (pinSpots.length ? any(this.free(pinSpots)) : null)
+          ?? this.nearest(true);
         if (fl) return this.go(fl, clamp(this.x + rand(-140, 140), fl.l, fl.r));
         return this.tumble(rand(-120, 120), -180);
       }
-      this.act = 'sit';
+      this.act = isBarHangRoot(this.stackRoot()) ? 'cling' : 'sit';
       this.since = now;
       this.until = now + rand(3, 7);
+      if (on('creative') && this.stackRider && Math.random() < 0.14) {
+        this.say(pickLine('stack_mid', [L('夹在中间最有安全感～', 'Cozy in the middle~'), L('承上启下的一只豚', 'Holding the middle tier!')]), 1.8);
+      }
       return;
     }
     if (now < this.paperHatUntil && (this.mode === 'rest' || this.mode === 'wallcling')) {
       this.act = 'sit'; this.since = now; this.until = this.paperHatUntil;
       return;
     }
-    // 抱在侧壁上时的自主决策：往上爬、顺重力往下滑、或蹬墙跳回地面/追橘子
+    // 抱在侧壁上时的自主决策：往上爬、顺重力往下滑、自主侧壁叠罗汉、或蹬墙跳回地面/追橘子
     if (this.mode === 'wallcling') {
       if (space.idle || space.saver) { this.until = now + 15; return; }
+      if (this.stackRider) {
+        if (on('creative') && Math.random() < 0.18) {
+          this.swayUntil = Math.max(this.swayUntil || 0, now + 2.2);
+          const tower = this.tower(), top = tower[tower.length - 1];
+          for (let i = 0; i < tower.length; i++) {
+            tower[i].waveAt = now + i * 0.06;
+            tower[i].waveStrength = 0.13 * Math.pow(0.86, i);
+            tower[i].next = 0;
+          }
+          top.say(pickLine('wall_tower_idle', [L('人体旗帜！核心力量拉满！', 'Human flag! Core strength maxed!'), L('横着看屏幕也挺新鲜～', 'Sideways desktop view~')]), 1.8);
+        }
+        this.act = 'sit'; this.since = now; this.until = now + rand(5, 9);
+        return;
+      }
       if (toys.length && (pinned === 'free' || pinned === 'floor' || pinned === 'dock')) {
         const toy = this.nearestToy(), fl = toy && this.toySpot(toy);
         if (fl && (pinned === 'free' || fl.at === pinned)) {
@@ -2322,6 +3437,10 @@ class Pet {
         }
       }
       const r = Math.random();
+      if (on('creative') && !formation && !toys.some(t => t.grab) && r < 0.14) {
+        const wallCrew = pets.filter(o => o.mode === 'wallcling' && o.wallDir === this.wallDir && !o.grab && !o.stackHost && !o.stackRider);
+        if (wallCrew.length >= 2 && wallCrew.includes(this) && startFormation(wallCrew)) return;
+      }
       const bBot = barBottom(space), flY = floorY(space);
       if (pinned === 'free' && playfulPhysics() && r < 0.12) {
         this.kickAt = now + 0.26;
@@ -2331,7 +3450,7 @@ class Pet {
       }
       const upLo = pinned === 'wall' ? bBot + this.half + 28 : bBot + this.headH + 20, upHi = this.y - 80;
       if (r < (pinned === 'wall' ? 0.36 : 0.42) && upHi > upLo) {
-        this.say(any([L('往上爬～', 'Climbing up~'), L('爬高高', 'Going up!')]), 1.3);
+        this.say(pickLine('wall_up', [L('往上爬～', 'Climbing up~'), L('爬高高', 'Going up!'), L('这面墙摩擦力刚刚好', 'Nice grip on this edge')]), 1.3);
         const goalY = pinned === 'wall' ? rand(upLo, upHi) : (r < 0.2 ? bBot + this.headH * 0.85 : rand(upLo, upHi));
         return this.climbWall(this.wallDir, goalY);
       }
@@ -2347,6 +3466,7 @@ class Pet {
         this.act = any(['sit', 'idle']);
         this.since = now;
         this.until = now + rand(3, 6.5);
+        if (Math.random() < 0.28) this.say(pickLine('wall_chill', [L('贴墙冷静一下', 'Chilling on the wall'), L('侧面看屏幕也挺热闹', 'Cool view from the side')]), 1.8);
         return;
       }
       // 蹬墙小跳回屏幕里
@@ -2361,6 +3481,15 @@ class Pet {
     if (space.saver) return Math.random() < 0.5 ? this.sit(20) : this.nap(20);
     if (this.stackRider) {
       const up = this.stackRider;
+      if (isBarHangRoot(this)) {
+        if (on('creative') && Math.random() < 0.2) {
+          this.swayUntil = Math.max(this.swayUntil || 0, now + 2.2);
+          const tower = this.tower(), tip = tower[tower.length - 1];
+          spawnFx('love', tip.x, tip.y - tip.headH * 0.4, { combo: 3 });
+          tip.say(pickLine('bar_hang_idle', [L('顶栏风铃晃悠悠 ♪', 'Swaying like a wind chime ♪'), L('在顶栏下面荡秋千～', 'Swinging under the top bar~')]), 1.8);
+        }
+        return this.play(['sit', rand(5, 9)]);
+      }
       if (on('creative') && !toys.length && now >= this.nextCarryAt && now >= this.paperHatUntil && now >= up.paperHatUntil
           && !up.stackRider && !up.grab && this.k >= up.k * 1.1 && Math.random() < 0.12) {
         const x = clamp(this.x + (this.x < (p.l + p.r) / 2 ? 1 : -1) * rand(70, 145), p.l, p.r);
@@ -2371,6 +3500,7 @@ class Pet {
         }
       }
       if (on('creative') && up.stackRider && Math.random() < 0.16) {
+        this.swayUntil = Math.max(this.swayUntil || 0, now + 2.2);
         const tower = this.tower(), top = tower[tower.length - 1];
         for (let i = 0; i < tower.length; i++) {
           tower[i].waveAt = now + i * 0.065;
@@ -2378,7 +3508,9 @@ class Pet {
           tower[i].next = 0;
         }
         spawnFx('love', top.x, top.y - top.headH, { combo: 4 });
-        top.say(any([L('叠高高合唱团 ♪', 'Capy tower choir ♪'), L('稳如泰山～', 'Rock solid tower~')]));
+        top.say(pickLine('tower_choir', [L('叠高高合唱团 ♪', 'Capy tower choir ♪'), L('稳如泰山～', 'Rock solid tower~'), L('只要底座不动，塔就不会塌', 'Steady base, steady tower')]));
+      } else if (on('creative') && Math.random() < 0.14) {
+        this.say(pickLine('stack_base', [L('稳住，底盘很扎实！', 'Rock solid foundation!'), L('上面几位少吃点橘子啊…', 'Easy on the oranges up there...')]), 1.8);
       }
       return this.play(['sit', rand(4, 8)]);
     }
@@ -2414,12 +3546,25 @@ class Pet {
     const pals = pets.filter(o => o !== this && o.canHost() && (pinned === 'free' || o.at === pinned));
     if (creative && this.at === 'bar' && space.island?.open && r < 0.32) {
       const island = spaceBoxes.islandBox, left = this.x < island.l;
-      const edge = left ? island.l - this.half - 3 : island.r + this.half + 3;
-      if (inside(p, edge, 6)) return this.walk(clamp(edge, p.l, p.r), false, () => {
-        this.face = left ? 1 : -1;
-        this.play(['look', 2.4], ['idle', 1]);
-        this.say(any([L('岛上有啥？', "What's on the island?"), L('在放歌吗♪', 'Music? ♪')]));
-      });
+      const rawEdge = left ? island.l - this.half - 3 : island.r + this.half + 3;
+      const trySlot = (seg, edgeX, faceDir) => {
+        if (!inside(seg, edgeX, 6)) return false;
+        const slotX = this.spotSlot(seg, edgeX, 1.08);
+        if (Math.abs(slotX - edgeX) > this.half * 5.2) return false;
+        const after = () => {
+          this.face = faceDir;
+          this.play(['look', 1.6], ['glad', 1.1], ['idle', 1]);
+          spawnFx('love', this.x, this.y - this.headH * 0.7, { combo: 3 });
+          this.say(pickLine('island_groove', [L('岛上有啥好听的 ♪', 'Good tunes on the island ♪'), L('排排坐听歌摇摆～', 'Queued up & vibing~'), L('跟着节奏点点头 ♪', 'Nodding to the beat ♪')]), 1.9);
+        };
+        if (seg === p) this.walk(clamp(slotX, p.l, p.r), false, after);
+        else { this.go(seg, slotX); this.then = after; }
+        return true;
+      };
+      if (trySlot(p, rawEdge, left ? 1 : -1)) return;
+      const altEdge = left ? island.r + this.half + 3 : island.l - this.half - 3;
+      const altSeg = this.places.find(q => q.at === 'bar' && q !== p && inside(q, altEdge, 6));
+      if (altSeg && trySlot(altSeg, altEdge, left ? -1 : 1)) return;
     }
     if (creative && r >= 0.11 && r < 0.18 && startTrain(this, p)) return;
     if (this.mates(p).some(o => o.mode === 'rest' && Math.abs(o.x - this.x) < (o.half + this.half) * 0.8)) {
@@ -2427,12 +3572,27 @@ class Pet {
       if (Math.abs(x - this.x) > this.half) return this.walk(x);
       if (others.length) return this.go(any(others));
     }
-    // 顶栏无聊时纵身跳水（固定顶栏时不跳走）
-    if (creative && pinned === 'free' && this.at === 'bar' && on('floor_top') && r < 0.14) return this.diveFromBar();
-    if (creative && this.at !== 'bar' && pals.length && r < 0.11 && !toys.some(t => t.grab)) {
+    // 顶栏无聊时纵身跳水（固定顶栏时不跳走），或与顶栏同伴自主挂串叠罗汉
+    if (creative && this.at === 'bar' && pals.length && r < 0.12 && !toys.some(t => t.grab)) {
+      const crew = pets.filter(o => readyForStack(o) && o.at === 'bar' && !o.stackHost && !o.stackRider && !o.then && o.act !== 'sleep');
+      if (crew.length >= 2 && crew.includes(this) && startFormation(crew)) return;
+    }
+    if (creative && pinned === 'free' && this.at === 'bar' && on('floor_top') && r < 0.16) return this.diveFromBar();
+    if (creative && this.at !== 'bar' && pals.length && r < 0.16 && !toys.some(t => t.grab)) {
+      // 附近已有未满 5 层的静置罗汉塔时，空闲豚可主动跳上去加层（不限大小顺序！）
+      const existingRoot = pets.find(o => o !== this && !o.grab && !o.stackHost && o.stackRider && !o.collapseWarned
+        && o.mode === 'rest' && o.at === this.at && o.id === this.id && Math.abs(o.x - this.x) <= 420
+        && o.tower().length < Math.min(5, pets.length));
+      if (existingRoot && !formation && Math.random() < 0.45) {
+        const top = towerTop(existingRoot);
+        if (this.fitsStack(top) && this.tryStack(top, false)) {
+          this.say(this.fullK > top.fullK * 1.08 ? L('大只来压轴咯，稳住！', 'Big capy coming up, brace!') : L('算我一个，继续叠高高！', 'Count me in, higher!'), 1.5);
+          return;
+        }
+      }
       const crew = pets.filter(o => readyForStack(o) && o.at === this.at && o.id === this.id
         && !o.stackHost && !o.stackRider && !o.then && !o.followTarget && !o.chaseToy && o.act !== 'sleep');
-      if (crew.includes(this) && startFormation(crew)) return;
+      if (crew.length >= 2 && crew.includes(this) && startFormation(crew)) return;
     }
     // 走到左右侧屏幕边缘并顺着侧壁往上爬（仅自由活动模式自主离地爬墙）
     if (creative && pinned === 'free' && phys().wallCling > 0 && p.at === 'floor' && r < 0.18) {
@@ -2450,15 +3610,25 @@ class Pet {
     }
     // 边缘探头偷看（侧脸朝内蹲坐张望，避免正脸）
     if (creative && p.at === 'floor' && p.r - p.l > 240 && r < 0.22) {
+      // 若恰好位于双窗/屏边窄缝下方，优先施展特工撑墙烟囱爬！
+      const ch = pinned === 'free' && findChimney(this.x, this.y - 36, this.fullK);
+      if (ch && Math.abs(this.x - ch.cx) < 90 && Math.random() < 0.55) {
+        return this.walk(clamp(ch.cx, p.l, p.r), false, () => this.startChimney(ch));
+      }
       const leftEdge = Math.random() < 0.5;
       const edgeX = leftEdge ? p.l + 4 : p.r - 4;
       this.walk(edgeX, false, () => {
         this.face = leftEdge ? 1 : -1;
-        this.say(any([L('偷偷看一眼', 'Peeking...'), L('在忙啥呢', 'Whatcha doing?'), L('我在角落', 'Corner watch')]), 2.0);
+        this.say(any([L('偷偷看一眼', 'Peeking...'), L('在忙啥呢', 'Whatcha doing?'), L('我在角落', 'Corner watch')]), 2.0, 'chill', true);
         this.sit(rand(2.4, 4.2));
       });
       return;
     }
+    // 独生豚专属自抛自顶颠橘/对墙壁球；多豚偶发同步水豚人浪广播操
+    if (creative && pets.length === 1 && playfulPhysics() && this.hasOrange && !toys.length && flatSurface(this.at) && r < 0.34) {
+      if (this.soloBallPlay()) return;
+    }
+    if (creative && pets.length >= 3 && r >= 0.27 && r < 0.31 && triggerMexicanWave(this, true)) return;
     // 冲刺急刹滑铲
     if (playfulPhysics() && p.at === 'floor' && p.r - p.l > 360 && r < 0.27) {
       const dir = this.x < (p.l + p.r) / 2 ? 1 : -1;
@@ -2489,10 +3659,142 @@ class Pet {
       }
       return this.play(['shake'], ['idle', 1]);
     }
-    if (r < 0.86) return this.sit(rand(4, 10));
-    if (r < 0.93) return this.nap(rand(12, 28));
-    if (r < 0.97) this.say(timeLine());
+    if (r < 0.86) {
+      if (creative && this.at !== 'bar' && (this.extraOranges > 0 || petHat(this.i) !== 'none') && Math.random() < 0.14) {
+        spawnFx('crown_pop', this.x, this.y - this.headH);
+        this.say(pickLine('zen', [L('心如止水，万物皆可顶…', 'Zen mind, balancing all things...'), L('入定中，勿念工作…', 'Meditating, zero stress...')]), 2.2);
+        for (const o of pets) {
+          if (o !== this && o.mode === 'rest' && !o.grab && !o.stackRider && !o.then && o.at === this.at && o.id === this.id && Math.abs(o.x - this.x) < 240 && o.act === 'idle') {
+            o.face = this.x >= o.x ? 1 : -1;
+            o.sit(rand(4, 7));
+            o.next = 0;
+          }
+        }
+        return this.sit(rand(5, 8));
+      }
+      if (creative && this.at !== 'bar' && petHat(this.i) === 'towel' && now >= (this.nextSteamAt || 0) && Math.random() < 0.45) {
+        this.nextSteamAt = now + 10;
+        spawnFx('steam', this.x, this.y - this.headH * 0.92);
+        if (Math.random() < 0.65) {
+          this.say(pickLine('onsen_towel', [L('头顶小毛巾，泡汤既视感～', 'Warm towel on head, hot-spring vibes~'), L('呼～热气腾腾真惬意', 'Ahhh~ cozy onsen steam')]), 2.0);
+        }
+      }
+      return this.sit(rand(4, 10));
+    }
+    if (r < 0.93) {
+      if (creative && this.at !== 'bar') {
+        // 多豚靠背温泉叠叠睡：附近有正在睡的同伴时走过去肩并肩（0.76 半宽）依偎入睡
+        const sleeper = pets.find(o => o !== this && !o.grab && !o.stackHost && !o.stackRider
+          && o.mode === 'rest' && o.act === 'sleep' && o.at === this.at && o.id === this.id
+          && Math.abs(o.x - this.x) >= 70 && Math.abs(o.x - this.x) <= 340);
+        if (sleeper && Math.random() < 0.42) {
+          const side = this.x < sleeper.x ? -1 : 1;
+          const cozyX = clamp(sleeper.x + side * (sleeper.half + this.half) * 0.78, p.l, p.r);
+          if (Math.abs(cozyX - sleeper.x) >= (sleeper.half + this.half) * 0.72) {
+            return this.walk(cozyX, false, () => {
+              this.face = sleeper.face;
+              spawnFx('steam', (this.x + sleeper.x) * 0.5, this.y - this.headH * 0.78);
+              this.say(L('挨着睡暖洋洋的…', 'Cozy napping side by side...'), 2.0, 'sleep');
+              this.nap(rand(14, 24));
+            });
+          }
+        }
+        const buddy = pets.find(o => o !== this && !o.grab && !o.stackHost && !o.stackRider && !o.then && !inFormation(o)
+          && o.mode === 'rest' && o.act === 'idle' && o.at === this.at && o.id === this.id
+          && Math.abs(o.x - this.x) >= 110 && Math.abs(o.x - this.x) <= 240);
+        if (buddy && Math.random() < 0.25) {
+          buddy.face = this.x >= buddy.x ? 1 : -1;
+          buddy.say(L('哈欠…被传染困意啦…', 'Yawn... sleepy vibes are contagious...'), 1.8, 'sleep');
+          buddy.nap(rand(12, 22));
+          buddy.next = 0;
+        }
+      }
+      return this.nap(rand(12, 28));
+    }
+    if (r < 0.97) this.say(timeLine(this.at, this), 2.4, null, true);
     this.idle(2, 5);
+  }
+
+  /** 窗口消失 0.28s 猫和老鼠踩空滞空 */
+  enterCoyote(vx = 0) {
+    this.dismissIdleTalk();
+    this.planSpot = null;
+    this.chimney = null;
+    if (!on('creative') || !space || space.saver || space.idle || this.mode === 'gone') {
+      return this.stackRider ? this.dropTower(vx, 0) : this.tumble(vx, 0);
+    }
+    this.mode = 'coyote';
+    this.act = 'look';
+    this.at = null;
+    this.id = undefined;
+    this.trip = this.then = this.meet = this.chaseToy = null;
+    this.plan = [];
+    this.coyoteUntil = now + 0.28;
+    this.coyoteVx = vx;
+    if (this.stackRider) this.towerFall = true;
+    this.squash(0.94, 1.08);
+    spawnFx('question', this.x, this.y - this.headH - 8, { glyph: '!' });
+    this.say(pickLine('coyote', [L('欸？我脚下的窗口呢？！', 'Huh? Where did my window go?!'), L('糟糕，踩空啦——！', 'Uh-oh, thin air—!')]), 1.4, 'oops');
+    this.next = 0;
+  }
+  /** 双窗/屏边窄缝特工撑墙烟囱爬 */
+  startChimney(ch) {
+    if (!ch || this.stackRider || this.stackHost || this.grab) return false;
+    this.dismissIdleTalk();
+    this.planSpot = null;
+    this.chimney = ch;
+    Object.assign(this, {
+      mode: 'chimney', act: 'walk', at: null, id: undefined, x: ch.cx, k: this.fullK,
+      vx: 0, v: 0, far: 0, trip: null, then: null, meet: null, chaseToy: null, plan: [], since: now, back: false,
+    });
+    this.squash(0.92, 1.08);
+    this.say(pickLine('chimney', [L('看我特工撑墙烟囱爬！', 'Spy chimney-climb up!'), L('窄缝刚好卡住，一扭一扭往上爬～', 'Perfect chimney squeeze, climbing up~')]), 1.7, 'happy');
+    this.next = 0;
+    return true;
+  }
+  /** 独生豚自抛自顶颠橘 / 对墙壁球反弹 */
+  soloBallPlay() {
+    if (!this.hasOrange || toys.length || !space) return false;
+    const head = this.headPos();
+    const nearLeft = this.x < 260, nearRight = this.x > space.w - 260;
+    const wallShot = nearLeft || nearRight;
+    const dir = nearLeft ? -1 : nearRight ? 1 : this.face;
+    const vx = wallShot ? dir * rand(380, 520) : rand(-55, 55);
+    const vy = wallShot ? -rand(460, 560) : -rand(520, 620);
+    const o = spawnOrange(head.x, head.y - 6, vx, vy);
+    if (!o) return false;
+    this.hasOrange = false;
+    this.orangeRegrowAt = now + rand(18, 26);
+    o.poppedBy = this;
+    this.face = dir;
+    this.squash(0.92, 1.1);
+    this.play(['look', 0.9], ['idle', 1]);
+    spawnFx('crown_pop', head.x, head.y);
+    this.say(wallShot ? L('一个人的壁球也超好玩！', 'Solo wall-ball is awesome!') : L('独生豚自抛自接，看好咯！', 'Solo self-toss & catch, watch this!'), 1.6, 'orange');
+    this.next = 0;
+    return true;
+  }
+  /** 向同平面叠罗汉塔尖高抛送一颗皇冠橘 */
+  lobCrownToSpire(toy) {
+    if (!on('creative') || !playfulPhysics() || !this.hasOrange || this.stackRider) return false;
+    const root = pets.find(o => o !== this && !o.grab && !o.stackHost && o.stackRider
+      && o.mode === 'rest' && o.at === this.at && o.id === this.id
+      && Math.abs(o.x - this.x) >= 110 && Math.abs(o.x - this.x) <= 360
+      && towerTop(o).hasOrange && towerTop(o).extraOranges < 2);
+    if (!root) return false;
+    const spire = towerTop(root), sh = spire.headPos();
+    const dur = clamp(Math.abs(sh.x - toy.x) / 380, 0.55, 0.82);
+    toy.vx = (sh.x - toy.x) / dur;
+    toy.vy = (sh.y - toy.r - 12 - toy.y - 0.5 * 2100 * dur * dur) / dur;
+    toy.groundedAt = null;
+    toy.poppedBy = this;
+    this.chaseToy = null;
+    this.face = Math.sign(spire.x - this.x) || this.face;
+    this.squash(1.12, 0.89);
+    this.play(['glad', 1.0], ['idle', 1]);
+    spawnFx('crown_pop', toy.x, toy.y);
+    this.say(L('给塔尖传颗皇冠橘！', 'Lobbing a crown orange to the spire!'), 1.6, 'orange');
+    return true;
   }
 
   visit(o) {
@@ -2538,6 +3840,8 @@ class Pet {
       this.play(...plan, ['glad', 1.6], ['idle', 1]); o.play(['glad', 1.6], ['idle', 1]);
       return this.say(any([L('你好呀', 'Hi there'), L('一起玩', "Let's play"), L('贴贴', 'Hug')]), 1.6);
     }
+    this.mode = 'rest';
+    if (this.here && this.separateFromMates(this.here)) return;
     this.play(...plan, ['idle', rand(1, 3) / lively()]);
   }
 
@@ -2643,7 +3947,7 @@ class Pet {
     if (speed < (chain ? P.bowlingMin * 0.46 : P.bowlingMin)) return;
     for (const o of pets) {
       if (o === this || o.grab || o.userMoved || o.mode === 'gone' || o.mode === 'held' || now - o.lastHitBy < 0.45) continue;
-      if (o.stackHost && o.stackRoot().grab) continue;
+      if (o.stackRoot() === this.stackRoot() || (o.stackHost && (o.stackRoot().grab || o.stackRoot().towerFall))) continue;
       const dx = o.x - this.x, dy = (o.y - o.headH * 0.5) - (this.y - this.headH * 0.5);
       if (Math.abs(dx) < (this.half + o.half) * 0.8 && Math.abs(dy) < (this.headH + o.headH) * 0.42) {
         // 大只的身体碰撞框可能比接人范围高。正上方对准塔尖时等脚底抵达，避免提前撞飞底座。
@@ -2757,7 +4061,7 @@ class Pet {
     if (this.followTarget && this.mode === 'walk') { this.stepFollow(dt); return ms; }
     if (toys.length && !this.catchTarget && this.mode === 'rest' && this.act !== 'eat' && this.act !== 'sleep'
         && ['floor', 'dock', 'win'].includes(this.at)) {
-      const snack = toys.find(o => !o.grab && o.groundedAt != null && now - o.groundedAt >= 0.9
+      const snack = toys.find(o => !o.grab && o.sumoYieldBy !== this && o.groundedAt != null && now - o.groundedAt >= 0.9
         && Math.hypot(o.vx, o.vy) < 95 && Math.abs(o.x - this.x) <= this.half + o.r + 14
         && Math.abs(o.y + o.r - this.y) <= this.headH * 0.55);
       if (snack) {
@@ -2766,7 +4070,40 @@ class Pet {
         return ms;
       }
     }
-    if (this.stackRider && playfulPhysics() && this.riderLoad() > this.k * 1.08) {
+    if (!this.stackHost && this.stackRider && this.collapseAt > 0) {
+      if (!playfulPhysics() || space.full || space.saver || space.idle) {
+        this.collapseAt = 0; this.collapseWarned = false;
+      } else if (!this.grab && !this.towerFall) {
+        if (!this.collapseWarned && now >= this.collapseAt - 1.5) {
+          this.collapseWarned = true;
+          const spire = towerTop(this), leanDir = this.collapseDir || Math.sign(this.lastSway || 0) || spire.face || 1;
+          if (spire.extraOranges > 0) {
+            while (spire.extraOranges > 0) spire.blowOrange(leanDir);
+          } else if (spire.hasOrange) {
+            spire.flingHeadOrange(leanDir * 260, -220);
+          }
+          const { buckleHost, topHeavyScore } = towerMetrics(this);
+          const who = buckleHost ?? this;
+          spawnFx('sweat', who.x + who.face * who.half * 0.8, who.y - who.headH * 0.65, { dir: who.face });
+          who.squash(1.16, 0.86);
+          who.say(topHeavyScore >= 0.28 ? L('上面太沉啦！腿在打摆子要塌咯…', 'Too heavy up top! Legs trembling...') : L('叠太高晃得停不下来，要散架啦！', 'Too tall & wobbly, losing balance!'), 1.5, 'oops');
+        } else if (now >= this.collapseAt) {
+          collapseTower(this);
+          return ms;
+        }
+      }
+    }
+    const hangChain = this.stackRider && isBarHangRoot(this.stackRoot());
+    if (hangChain) {
+      if (!this.stackHost && playfulPhysics() && this.tower().length >= 4) {
+        if (!this.nextSweat) this.nextSweat = now + rand(5.5, 8.5);
+        if (now >= this.nextSweat) {
+          this.nextSweat = now + rand(5.5, 8.5);
+          spawnFx('sweat', this.x + this.face * this.half * 0.79, Math.max(8, this.y - this.headH * 0.63), { dir: this.face });
+          if (Math.random() < 0.35) this.say(any([L('抓紧啦，下面挂了一整串…', 'Hold tight, whole chain below...'), L('核心力量撑住全场！', 'Core strength holding everyone!')]), 1.6);
+        }
+      } else this.nextSweat = 0;
+    } else if (this.stackRider && playfulPhysics() && this.riderLoad() > this.k * 1.08) {
       if (!this.nextSweat) this.nextSweat = now + rand(2.2, 3.6);
       if (now >= this.nextSweat) {
         this.nextSweat = now + rand(2.2, 3.6);
@@ -2775,6 +4112,7 @@ class Pet {
       }
     } else this.nextSweat = 0;
     if (!this.hasOrange && !this.stackRider && now >= this.orangeRegrowAt && !inFormation(this)
+        && !(this.mode === 'stack' && isBarHangRoot(this.stackRoot()))
         && (this.mode === 'rest' || this.mode === 'stack' || this.mode === 'wallcling')
         && ['idle', 'sit'].includes(this.act) && !this.then && !this.lureToy) {
       this.restoreOrange();
@@ -2819,10 +4157,10 @@ class Pet {
           if (this.mode === 'wallcling') {
             this.lastDodge = now; this.hoverStart = 0;
             if (this.y > floorY(space) * 0.45) {
-              this.say(L('我往上挪点', 'Moving up a bit'), 1.3);
+              this.say(L('往上爬两步让开鼠标', 'Climbing up out of your way'), 1.3, 'chill');
               this.climbWall(this.wallDir, this.y - 210);
             } else {
-              this.say(L('我往下滑点', 'Sliding aside'), 1.3);
+              this.say(L('往下滑一点不挡你', 'Sliding down to clear the edge'), 1.3, 'chill');
               this.slideDownWall(this.wallDir, this.y + 240, false);
             }
           } else if (this.mode === 'stack') {
@@ -2830,7 +4168,7 @@ class Pet {
             const host = this.stackHost;
             this.detachHost();
             const fl = this.nearest(true);
-            if (fl) { this.say(L('我下来让让', 'Hopping down'), 1.3); this.go(fl, clamp(this.x + (this.mouse.x > this.x ? -180 : 180), fl.l, fl.r)); }
+            if (fl) { this.say(L('先下来给你腾个地儿', 'Hopping down to make room'), 1.3, 'chill'); this.go(fl, clamp(this.x + (this.mouse.x > this.x ? -180 : 180), fl.l, fl.r)); }
             if (host) host.dodgeCursor(this.mouse.x);
           } else {
             this.dodgeCursor(this.mouse.x);
@@ -2862,6 +4200,28 @@ class Pet {
           // 刚顶起时橘子仍在旧的进食半径内，等它落地再吃，接力球沿用原接球时刻。
           if (p && (toy.receiver ? now >= toy.passAt : !toy.juggles || toy.groundedAt != null) && Math.abs(toy.x - this.x) < this.half * 0.95
               && Math.abs((toy.y + toy.r) - this.y) < (toy.rally ? 3 : this.headH * 0.85)) {
+            // 两豚同时左右夹击同一颗橘子：鼻尖顶球小相扑 -> 大水豚礼貌让给小水豚！
+            if (on('creative') && !toy.sumoDone && !toy.receiver) {
+              const rival = pets.find(o => o !== this && o.chaseToy === toy && !o.grab && o.mode === 'walk'
+                && o.at === this.at && o.id === this.id && Math.abs(o.y - this.y) < 4
+                && Math.abs(o.x - toy.x) < o.half + toy.r + 44);
+              if (rival) {
+                toy.sumoDone = true;
+                toy.vy = -260; toy.vx = 0; toy.groundedAt = null;
+                this.squash(1.14, 0.88); rival.squash(1.14, 0.88);
+                spawnFx('spark', toy.x, toy.y - 6, { dir: this.face });
+                const big = this.k >= rival.k ? this : rival;
+                const small = big === this ? rival : this;
+                toy.sumoYieldBy = big;
+                big.chaseToy = null;
+                big.face = Math.sign(small.x - big.x) || big.face;
+                big.play(['sit', 2.4]);
+                big.say(L('你个头小，这颗甜橘让给你～', "You're smaller, this sweet one's yours~"), 1.7, 'orange');
+                small.say(L('谢谢大豚哥让橘子 ♥', 'Thanks for yielding, big bro ♥'), 1.6, 'happy');
+                big.next = small.next = 0;
+                return ms;
+              }
+            }
             if (this.passOrange(toy)) return ms;
             if (toys.length === 1 && !toy.rally && toy.kicks < 1 && playfulPhysics() && pets.length === 1 && Math.random() < 0.5) {
               // 只有单颗橘子时偶尔先顶一脚玩一下，多颗橘子直接开炫不拖沓
@@ -2881,6 +4241,7 @@ class Pet {
                 giftOrangeToBuddy(this, buddy, toy);
                 return ms;
               }
+              if (Math.random() < 0.35 && this.lobCrownToSpire(toy)) return ms;
             }
             eatOrange(this, toy);
             return ms;
@@ -2894,11 +4255,94 @@ class Pet {
         else if (guided) v = (run ? 245 : 54) * this.k * clamp(Math.abs(d) / 60, 0.45, 1);
         else v = (run ? 255 : 54) * this.k * (lively() > 2 ? 1.25 : 1) * (run ? clamp(Math.abs(d) / 60, 0.45, 1) : 1);
         const n = v * dt;
-        const o = !guided && !this.chaseToy && !this.then && this.mates(this).find(o => (o.x - this.x) * dir > 0 && Math.abs(o.x - this.x) < (o.half + this.half) * 0.95);
-        if (o && this.here) {
-          const p = this.here, x = o.x + dir * (o.half + this.half) * 1.1, h = 26 + CELL.bh * o.k * 1.1;
-          if (this.at !== 'bar' && inside(p, x, 0) && Math.random() < 0.7 && clear(space, this, { x, y: p.y }, h, this.k)) { this.go(p, x); this.trip.h = h; return ms; }
-          this.x = clamp(this.x, p.l, p.r);
+        let o = null, oDist = Infinity;
+        const pCur = this.here;
+        if (!this.catchTarget && pCur) {
+          for (let j = 0; j < pets.length; j++) {
+            const cand = pets[j];
+            if (cand === this || cand.removed || cand.mode === 'gone' || cand.mode === 'held'
+                || cand.stackHost || cand.trip || cand.at !== this.at || cand.id !== this.id
+                || Math.abs(cand.y - this.y) >= 3) continue;
+            const ahead = (cand.x - this.x) * dir;
+            if (ahead <= 0) continue;
+            const sameWalk = cand.mode === 'walk' && Math.sign((cand.goal ?? cand.x) - cand.x) === dir;
+            const touch = (cand.half + this.half) * (sameWalk ? 0.90 : 0.96) + n;
+            if (ahead <= touch && ahead < oDist) { o = cand; oDist = ahead; }
+          }
+        }
+        if (o && pCur) {
+          const p = pCur;
+          const wantsPast = (this.goal - o.x) * dir > o.half * 0.55;
+          if (wantsPast && !this.stackRider && now >= (this.vaultCoolUntil || 0)) {
+            let last = o;
+            for (let stepC = 0; stepC < 2; stepC++) {
+              let nextC = null, nextD = Infinity;
+              for (let j = 0; j < pets.length; j++) {
+                const c2 = pets[j];
+                if (c2 === this || c2 === last || c2.removed || c2.mode === 'gone' || c2.mode === 'held'
+                    || c2.stackHost || c2.trip || c2.at !== this.at || c2.id !== this.id
+                    || Math.abs(c2.y - this.y) >= 3) continue;
+                const d2 = (c2.x - last.x) * dir;
+                if (d2 > 0 && d2 < (last.half + c2.half) * 1.05 + this.half * 1.9 && d2 < nextD) { nextC = c2; nextD = d2; }
+              }
+              if (!nextC) break;
+              last = nextC;
+            }
+            const landX = last.x + dir * (last.half + this.half) * 1.1;
+            const span = Math.abs(landX - this.x);
+            const maxSpan = this.at === 'bar' ? Math.max(115, this.half * 6.5) : Math.max(230, this.half * 6.2);
+            const canHeight = this.at === 'bar' || !last.stackRider?.stackRider;
+            let landClear = inside(p, landX, -1);
+            if (landClear) {
+              for (let j = 0; j < pets.length; j++) {
+                const m = pets[j];
+                if (m === this || m.removed || m.mode === 'gone' || m.mode === 'held'
+                    || m.stackHost || m.trip || m.at !== this.at || m.id !== this.id
+                    || Math.abs(m.y - this.y) >= 3) continue;
+                if (Math.abs(m.x - landX) < (m.half + this.half) * 0.85) { landClear = false; break; }
+              }
+            }
+            if (canHeight && landClear && span <= maxSpan) {
+              let h;
+              if (this.at === 'bar') {
+                h = clamp(Math.max(o.headH, last.headH) * 0.42 + 2, 12, 16);
+              } else {
+                let obsH = 0;
+                for (let m = o; m; m = m.stackRider) obsH += (m.stackRider ? SEATS.sit[0] : CELL.bh) * m.k;
+                if (last !== o) {
+                  let obsH2 = 0;
+                  for (let m = last; m; m = m.stackRider) obsH2 += (m.stackRider ? SEATS.sit[0] : CELL.bh) * m.k;
+                  obsH = Math.max(obsH, obsH2);
+                }
+                h = clamp(18 + obsH * 0.9, 34, 165);
+              }
+              if (this.at === 'bar' || clear(space, this, { x: landX, y: p.y }, h, this.k)) {
+                const savedChase = this.chaseToy, savedThen = this.then, savedPlanSpot = this.planSpot;
+                const savedRun = this.act === 'run', finalGoal = this.goal;
+                this.vaultCoolUntil = now + 0.32;
+                const from = { x: this.x, y: this.y }, to = { x: landX, y: p.y };
+                const dur = this.at === 'bar' ? clamp(0.25 + span / 340, 0.25, 0.44) : clamp(0.32 + span / 640, 0.32, 0.60);
+                this.face = dir;
+                this.trip = {
+                  from, to, h, p, k: this.k, t: now + 0.04, dur,
+                  vaultTarget: o, booped: false,
+                  runAfter: Math.abs(finalGoal - landX) > 12 ? finalGoal : null,
+                  runFast: savedRun, afterFn: savedThen,
+                };
+                Object.assign(this, { mode: 'hop', act: 'crouch', since: now, back: false, plan: [], goal: landX, chaseToy: savedChase, then: null, planSpot: savedPlanSpot });
+                this.squash(0.90, 1.12);
+                spawnFx('dust', this.x, this.y - 2, { dir: -dir });
+                return ms;
+              }
+            }
+          }
+          // 不可跨栏或目标不在对方身后：实体停靠在同伴身前，绝不穿模重叠
+          const stopX = clamp(o.x - dir * (o.half + this.half) * 0.98, p.l, p.r);
+          if ((this.x - stopX) * dir > -this.half * 0.8) this.x = stopX;
+          if (this.then) { const f = this.then; this.then = null; f(); return ms; }
+          if (inFormation(this)) { this.play(['idle', 0.35]); return ms; }
+          if (this.lureToy) { this.lureSettled = true; this.play(['idle', 0.5]); return ms; }
+          if (this.chaseToy) { this.chaseToy = null; this.idle(0.5, 1.1); return ms; }
           this.meet = o;
           this.arrive();
           return ms;
@@ -2930,6 +4374,19 @@ class Pet {
           const dy = to.y - from.y - 4 * h * (1 - 2 * t);
           this.tilt = this.face * clamp(Math.atan2(dy, Math.max(50, Math.abs(to.x - from.x))) * 12, -14, 14);
         }
+        if (this.trip.vaultTarget && !this.trip.booped && t >= 0.46) {
+          this.trip.booped = true;
+          const vt = this.trip.vaultTarget;
+          if (playfulPhysics() && !vt.removed && vt.at === this.trip.p.at && Math.abs(vt.y - this.trip.to.y) < 4) {
+            const sleeping = vt.act === 'sleep';
+            vt.squash(sleeping ? 1.05 : 1.11, sleeping ? 0.96 : 0.90);
+            vt.next = 0;
+          }
+          if (on('creative') && now >= (this.nextVaultSayAt || 0) && Math.random() < 0.48) {
+            this.nextVaultSayAt = now + 3.8;
+            this.say(pickLine('vault', [L('借过～跳山羊！', 'Leapfrog, coming through!'), L('嘿咻！跨栏过去咯！', 'Hurdle hop!'), L('不挤你，我跳过去～', 'Hopping right over~')]), 1.3);
+          }
+        }
         Object.assign(this, arc(this.trip.from, this.trip.to, this.trip.h, t));
         this.k = this.trip.k + (this.trip.p.k - this.trip.k) * t;
         if (t >= 1) {
@@ -2950,7 +4407,24 @@ class Pet {
             this.climbWall(dir, goalY);
             return ms;
           }
+          if (this.trip.wallSlideAfter) {
+            const ws = this.trip.wallSlideAfter;
+            this.trip = null;
+            this.y = clamp(this.y - this.headH * 0.5, barBottom(space) + this.half + 12, floorY(space) - this.half - 12);
+            if (ws.stopY > 0 && ws.stopY <= this.y + 16) {
+              this.clingWall(ws.dir, false);
+            } else {
+              Object.assign(this, {
+                mode: 'wallslide', act: 'crouch', at: 'wall', id: ws.dir < 0 ? 'L' : 'R',
+                x: this.wallX(ws.dir), k: this.fullK, vx: 0, v: ws.v,
+                wallDir: ws.dir, wallDecel: 0, wallStopY: ws.stopY, wallEnd: now + 2.8, wallCatch: ws.catch,
+                face: ws.dir < 0 ? -1 : 1, since: now, back: false,
+              });
+            }
+            return ms;
+          }
           const landed = this.trip.p, runAfter = this.trip.runAfter, melt = this.trip.melt;
+          const afterFn = this.trip.afterFn, runFast = this.trip.runFast ?? true, savedSpot = this.planSpot;
           this.trip = null;
           this.mode = 'rest';
           this.land(landed, landed ? clamp(this.x, landed.l, landed.r) : this.x);
@@ -2958,8 +4432,11 @@ class Pet {
           if (melt && on('creative')) this.melt();
           else if (this.chaseToy && toys.includes(this.chaseToy)) {
             this.arrive(['land']);
-          } else if (runAfter != null && this.here && Math.abs(runAfter - this.x) > 30) {
-            this.walk(clamp(runAfter, this.here.l, this.here.r), true);
+          } else if (runAfter != null && this.here && Math.abs(runAfter - this.x) > 14) {
+            this.walk(clamp(runAfter, this.here.l, this.here.r), runFast, afterFn || null);
+            if (savedSpot && afterFn) this.planSpot = savedSpot;
+          } else if (afterFn) {
+            afterFn();
           } else {
             this.arrive(['land']);
           }
@@ -2969,7 +4446,14 @@ class Pet {
       case 'warp': {
         if (t < 0.45) this.k = this.trip.k * (1 - ease(t / 0.45));
         else { this.x = this.trip.to.x; this.y = this.trip.to.y; this.k = this.trip.p.k * ease((t - 0.45) / 0.55); }
-        if (t >= 1) { this.land(this.trip.p, this.trip.to.x); this.arrive(['land']); }
+        if (t >= 1) {
+          this.land(this.trip.p, this.trip.to.x);
+          if (this.greetSize) {
+            const g = this.greetSize; this.greetSize = 0;
+            this.say(g >= 1.16 ? L('大块头新伙伴驾到！', 'Big chonky newcomer here!') : g <= 0.74 ? L('小小只新伙伴报到～', 'Tiny baby capy reporting in~') : L('新伙伴加入大家庭啦～', 'New buddy joined the crew~'), 2.0, 'happy');
+          }
+          this.arrive(['land']);
+        }
         return ms;
       }
       case 'wallclimb': {
@@ -2978,6 +4462,31 @@ class Pet {
         const stepY = 64 * this.k * (lively() > 2 ? 1.25 : 1) * dt;
         this.x = this.wallX(this.wallDir);
         this.face = this.wallDir < 0 ? -1 : 1; // 始终头朝上爬
+        // 侧壁爬行实体防穿模：上方遇到贴墙或同向爬墙同伴时越肩跳或实体停靠在下方
+        let blocker = null, bDist = Infinity;
+        for (let j = 0; j < pets.length; j++) {
+          const o = pets[j];
+          if (o === this || o.removed || (o.mode !== 'wallcling' && o.mode !== 'wallclimb') || o.wallDir !== this.wallDir || o.stackHost) continue;
+          const upGap = this.y - o.y;
+          if ((upGap > 0 || (upGap === 0 && o.i < this.i)) && upGap <= (o.half + this.half) * 0.98 + stepY && upGap < bDist) { blocker = o; bDist = upGap; }
+        }
+        if (blocker) {
+          const leapY = blocker.y - (blocker.half + this.half) * 1.12;
+          if (this.wallGoalY < blocker.y - blocker.half * 0.5 && leapY >= barBottom(space) + this.half + 14 && !blocker.stackRider && now >= (this.vaultCoolUntil || 0)) {
+            this.vaultCoolUntil = now + 0.45;
+            const dir = this.wallDir, edgeX = dir < 0 ? this.half : space.w - this.half;
+            const from = { x: edgeX, y: this.y + this.headH * 0.5 };
+            const to = { x: edgeX, y: leapY + this.headH * 0.5 };
+            this.x = from.x; this.y = from.y;
+            this.trip = { from, to, h: 28, p: { at: 'wall', id: dir < 0 ? 'L' : 'R', y: to.y, l: edgeX, r: edgeX, k: this.fullK }, k: this.k, t: now + 0.04, dur: 0.36, wallTarget: { dir, goalY: this.wallGoalY } };
+            Object.assign(this, { mode: 'hop', act: 'crouch', since: now, back: false, plan: [] });
+            blocker.squash(1.08, 0.92); blocker.next = 0;
+            return ms;
+          }
+          this.y = clamp(blocker.y + (blocker.half + this.half) * 1.05, barBottom(space) + this.half + 10, floorY(space) - this.half - 10);
+          this.clingWall(this.wallDir, false);
+          return ms;
+        }
         if (Math.abs(dy) <= stepY || dy >= 0) {
           this.y = this.wallGoalY;
           const bBot = barBottom(space);
@@ -3032,7 +4541,47 @@ class Pet {
         } else {
           this.v = clamp(this.v + 150 * dt, 140, 560);
         }
-        this.y += this.v * dt;
+        const prevY = this.y;
+        const nextY = prevY + this.v * dt;
+        // 侧壁下滑实体碰撞：下方有同伴时越肩跳山羊翻越，无空间则实体刹停在上方
+        let slideBlock = null, sbDist = Infinity;
+        for (let j = 0; j < pets.length; j++) {
+          const o = pets[j];
+          if (o === this || o.removed || (o.mode !== 'wallcling' && o.mode !== 'wallclimb') || o.wallDir !== this.wallDir || o.stackHost) continue;
+          const dnGap = o.y - prevY;
+          if (dnGap > 0 && nextY + (this.half + o.half) * 0.96 >= o.y && dnGap < sbDist) { slideBlock = o; sbDist = dnGap; }
+        }
+        if (slideBlock) {
+          const wantsPast = !this.wallStopY || this.wallStopY > slideBlock.y + slideBlock.half * 0.45;
+          const leapY = this.wallSlot(this.wallDir, slideBlock.y + (slideBlock.half + this.half) * 1.15, 1.04);
+          if (wantsPast && !slideBlock.stackRider && leapY > slideBlock.y + (slideBlock.half + this.half) * 0.95
+              && leapY <= floorY(space) - this.half - 16 && now >= (this.vaultCoolUntil || 0)) {
+            this.vaultCoolUntil = now + 0.42;
+            const dir = this.wallDir, edgeX = dir < 0 ? this.half : space.w - this.half;
+            const from = { x: edgeX, y: prevY + this.headH * 0.5 };
+            const to = { x: edgeX, y: leapY + this.headH * 0.5 };
+            this.x = from.x; this.y = from.y;
+            this.trip = {
+              from, to, h: 30,
+              p: { at: 'wall', id: dir < 0 ? 'L' : 'R', y: to.y, l: edgeX, r: edgeX, k: this.fullK },
+              k: this.k, t: now + 0.04, dur: 0.34,
+              wallSlideAfter: { dir, stopY: this.wallStopY, catch: this.wallCatch, v: Math.max(120, this.v * 0.75) },
+            };
+            Object.assign(this, { mode: 'hop', act: 'crouch', since: now, back: false, plan: [] });
+            slideBlock.squash(1.10, 0.91); slideBlock.next = 0;
+            if (on('creative') && now >= (this.nextVaultSayAt || 0)) {
+              this.nextVaultSayAt = now + 3.5;
+              this.say(L('借过～墙上跳山羊！', 'Wall leapfrog, coming through!'), 1.3);
+            }
+            return ms;
+          }
+          this.y = clamp(slideBlock.y - (slideBlock.half + this.half) * 1.06, barBottom(space) + this.half + 12, floorY(space) - this.half - 12);
+          slideBlock.squash(1.08, 0.93); slideBlock.next = 0;
+          this.wallStopY = 0;
+          this.clingWall(this.wallDir, false);
+          return ms;
+        }
+        this.y = nextY;
         this.x = this.wallX(this.wallDir);
         if (this.v > 80 && Math.random() < 7 * dt) spawnFx(playfulPhysics() ? 'spark' : 'dust', this.wallDir < 0 ? 8 : space.w - 8, this.y, { dir: -this.wallDir });
         const floor = floorY(space);
@@ -3093,7 +4642,39 @@ class Pet {
         this.x = clamp(this.x, p.l, p.r);
         if (Math.abs(this.vx) > 160 && Math.random() < 12 * dt) spawnFx(playfulPhysics() ? 'spark' : 'dust', this.x - Math.sign(this.vx) * this.half * 0.6, this.y - 4, { dir: -Math.sign(this.vx) });
         this.checkPetHits();
+        // 低中速滑行实体碰撞：肉垫多米诺挤挤乐（不穿模、逐个传递滑行动量）
+        if (!this.towerFall && Math.abs(this.vx) >= 60 && Math.abs(this.vx) < phys().bowlingMin) {
+          const sDir = Math.sign(this.vx);
+          for (let j = 0; j < pets.length; j++) {
+            const o = pets[j];
+            if (o === this || o.removed || o.mode !== 'rest' || o.grab || o.stackHost || o.stackRider || inFormation(o)) continue;
+            if (o.at !== this.at || o.id !== this.id || Math.abs(o.y - this.y) >= 4) continue;
+            const ahead = (o.x - this.x) * sDir;
+            if (ahead > 0 && ahead < (this.half + o.half) * 0.95) {
+              const transfer = clamp(Math.abs(this.vx) * 0.76, 145, phys().bowlingMin * 0.85);
+              this.x = clamp(o.x - sDir * (this.half + o.half) * 0.97, p.l, p.r);
+              this.vx *= 0.16;
+              Object.assign(o, { mode: 'slide', act: 'crouch', vx: sDir * transfer, v: 0, since: now, back: false, then: null, chaseToy: null, next: 0 });
+              this.squash(0.89, 1.12);
+              o.squash(0.89, 1.12);
+              spawnFx('dust', (this.x + o.x) * 0.5, this.y - 4, { dir: sDir });
+              if (on('creative')) {
+                o.say(pickLine('domino', [L('别挤啦～多米诺豚！', 'Hey~ capy domino!'), L('噗！一个推一个～', 'Boop! Chain nudge~'), L('肉垫碰碰车！', 'Chubby bumper cars!')]), 1.3);
+              }
+              break;
+            }
+          }
+        }
         if (Math.abs(this.vx) < 48) {
+          if (this.towerFall && this.stackRider) {
+            if (fitsTowerAt(this.tower(), p.y, p.at)) {
+              this.finishTowerLand(p, this.maxImpactV);
+              return ms;
+            }
+            for (const m of this.tower()) m.lastHitBy = now;
+            this.towerFall = false;
+            this.scatterRiders(this.vx);
+          }
           const hard = this.maxImpactV > phys().hardV;
           this.land(p, this.x);
           if (hard) {
@@ -3115,6 +4696,31 @@ class Pet {
         this.go(spot, clamp(side < 0 ? spot.l + this.half * 0.6 : spot.r - this.half * 0.6, spot.l, spot.r), true);
         return ms;
       }
+      case 'coyote': {
+        if (now < this.coyoteUntil) return Math.min(ms, Math.max(8, (this.coyoteUntil - now) * 1000));
+        const cvx = this.coyoteVx || 0;
+        if (this.stackRider) this.dropTower(cvx, 40);
+        else this.tumble(cvx, 40);
+        return ms;
+      }
+      case 'chimney': {
+        const ch = this.chimney;
+        if (!ch) { this.enterCoyote(0); return ms; }
+        const stepY = 58 * this.k * dt;
+        this.x = ch.cx;
+        this.y -= stepY;
+        this.far += stepY;
+        this.tilt = playfulPhysics() ? Math.sin(now * 14) * 7 : 0;
+        if (this.y <= ch.topY + this.headH * 0.45) {
+          const spot = ch.winSpot;
+          this.chimney = null;
+          this.tilt = 0;
+          this.say(L('特工登顶成功！', 'Spy reached the roof!'), 1.4, 'happy');
+          this.go(spot, clamp(ch.cx, spot.l, spot.r), true);
+          return ms;
+        }
+        return ms;
+      }
       case 'fall': return this.drop(dt);
       case 'held': return ms;
       case 'gone': return 1000;
@@ -3133,10 +4739,15 @@ class Pet {
       this.nextZzz = now + (this.pairedNap ? 3.7 : rand(3.2, 4.8));
       spawnFx('zzz', this.x + this.face * this.half * 0.5, this.y - this.headH * 0.85);
     }
+    if (this.chimeAmp > 0) {
+      this.chimeAmp *= Math.exp(-1.6 * dt);
+      if (this.chimeAmp < 0.15) this.chimeAmp = 0;
+    }
     if (now >= this.until) { if (this.plan.length) this.pop(); else this.decide(); return ms; }
     const fps = ACTS[this.act][2];
     let baseWait = Math.min(fps ? 1000 / fps : 200, Math.max(16, (this.until - now) * 1000));
-    if (this.stackRider && !this.stackHost && (now < windGustUntil || (this.stackRider.stackRider && playfulPhysics()))) baseWait = Math.min(baseWait, 32);
+    if (this.grab?.rubbing) baseWait = Math.min(baseWait, 32);
+    else if (this.stackRider && !this.stackHost && (this.collapseAt > 0 || now < windGustUntil || this.chimeAmp > 0.15 || ((now < (this.swayUntil || 0) || Math.abs(this.swaySmooth || 0) > 0.05) && playfulPhysics()))) baseWait = Math.min(baseWait, Math.max(motionMs(), 16));
     else if (this.extraOranges && now < this.crownSettleAt) baseWait = Math.min(baseWait, 50);
     return this.sx !== 1 || this.sy !== 1 ? Math.min(ms, baseWait) : baseWait;
   }
@@ -3171,7 +4782,20 @@ class Pet {
       const visible = this.y > bBot + 24 && this.y < floor - 14;
       // 只有撞墙时仍高速陡峭朝上飞才跳过抱壁继续冲天；常规向左右抛掷一律走三档侧壁互动
       const steepSky = this.v < -1150 && -this.v > hitVx * 0.95;
-      if (visible && P.wallCling > 0 && !this.barBroken && !steepSky) {
+      if (this.towerFall && this.stackRider) {
+        if (visible && P.wallCling > 0 && !this.barBroken && !steepSky && hitVx < P.wallCling * 0.85) {
+          const prevX = this.x;
+          this.x = dir < 0 ? 4 : space.w - 4;
+          if (this.landTower(this.tower(), this.y)) { this.towerFall = false; return ms; }
+          this.x = prevX;
+        }
+        if (hitVx >= P.wallCling * 0.85) {
+          for (const m of this.tower()) m.lastHitBy = now;
+          this.towerFall = false;
+          this.scatterRiders(-this.vx * 0.55);
+        }
+      }
+      if (visible && P.wallCling > 0 && !this.barBroken && !steepSky && !this.stackRider) {
         if (hitVx < P.wallCling) {
           this.spinV = this.tilt = 0;
           // 轻扔：直接抱住/踩稳侧屏壁！
@@ -3226,6 +4850,16 @@ class Pet {
           this.say(any([L('哎呀穿了…', 'Broke right through...'), L('顶栏碎啦', 'Oops, broke it'), L('太猛了啦', 'Too fast!')]), 1.5);
           return ms;
         }
+        if (this.towerFall && this.stackRider) {
+          if (!space?.bar?.low && this.v < P.barBreak * 0.78 && this.landTower(this.tower(), targetBar.y)) {
+            this.towerFall = false;
+            this.chimeAmp = 5.5;
+            return ms;
+          }
+          for (const m of this.tower()) m.lastHitBy = now;
+          this.towerFall = false;
+          this.scatterRiders(this.vx * 0.4);
+        }
         this.y = bBot;
         this.spinV = this.tilt = 0;
         this.squash(1.12, 0.88);
@@ -3236,9 +4870,13 @@ class Pet {
       }
     }
 
-    // 3. 正上方落下优先接人，侧面飞来的仍走保龄球碰撞。
+    // 3. 正上方落下优先接人，侧面飞来的仍走保龄球碰撞；单豚慢速落入双窗/屏边窄缝触发烟囱爬
     if (this.v > 0 && pets.length >= 2 && needsCatch(this) && on('creative') && this.catchImpact(wasY, P)) return ms;
     this.checkPetHits();
+    if (this.v > 0 && this.v < 960 && !this.stackRider && !this.barBroken && on('creative') && space.windows?.length) {
+      const ch = findChimney(this.x, this.y, this.fullK);
+      if (ch && this.y > ch.topY + 48 && this.y < floor - 48 && this.startChimney(ch)) return ms;
+    }
 
     // 4. 经过普通窗口顶部：慢落停稳，高速击穿继续坠落
     if (this.v > 0) {
@@ -3262,6 +4900,23 @@ class Pet {
           this.y = winSpot.y;
           this.spinV = this.tilt = 0;
           this.maxImpactV = Math.max(this.maxImpactV, this.v);
+          if (this.towerFall && this.stackRider) {
+            const sub = this.tower(), impact = this.v;
+            if (impact > P.towerBreakV || !fitsTowerAt(sub, winSpot.y, winSpot.at)) {
+              this.towerFall = false;
+              towerTop(this).popHeadOrange(this.vx);
+              for (const m of sub) m.lastHitBy = now;
+              this.scatterRiders(this.vx * 0.55);
+            } else if (P.maxBounce > 0 && impact > P.bounceMin && this.bounces < 1) {
+              this.v = -impact * P.floorR * 0.72; this.vx *= 0.78; this.bounces++;
+              for (const m of sub) m.squash(1.15, 0.86);
+              spawnFx('slam', this.x, winSpot.y, { hard: false });
+              return ms;
+            } else {
+              this.finishTowerLand(winSpot, impact);
+              return ms;
+            }
+          }
           if (P.maxBounce > 0 && this.v > P.bounceMin && this.bounces < 1) {
             this.v = -this.v * P.floorR; this.vx *= 0.78; this.bounces++;
             this.squash(1.18, 0.84);
@@ -3299,6 +4954,29 @@ class Pet {
       this.maxImpactV = Math.max(this.maxImpactV, impact);
       this.y = groundY;
       const groundSpot = dockSpot ?? this.places.find(p => p.at === 'floor' && inside(p, this.x, 8));
+      if (this.towerFall && this.stackRider) {
+        const sub = this.tower();
+        if (!groundSpot || impact > P.towerBreakV || !fitsTowerAt(sub, groundSpot.y, groundSpot.at)) {
+          this.towerFall = false;
+          towerTop(this).popHeadOrange(this.vx);
+          for (const m of sub) m.lastHitBy = now;
+          this.scatterRiders(this.vx * 0.55);
+        } else if (P.maxBounce > 0 && impact > P.bounceMin && this.bounces < 1) {
+          this.v = -impact * P.floorR * 0.72;
+          this.vx *= 0.78;
+          this.bounces++;
+          for (const m of sub) m.squash(1.15, 0.86);
+          spawnFx('slam', this.x, groundY, { hard: false });
+          return ms;
+        } else if (Math.abs(this.vx) > P.slideMin && Math.abs(this.vx) <= P.slideMin * 2.1) {
+          Object.assign(this, { mode: 'slide', act: 'crouch', v: 0, at: groundSpot.at, id: groundSpot.id, since: now, back: false });
+          for (const m of sub) m.squash(1.12, 0.88);
+          return ms;
+        } else {
+          this.finishTowerLand(groundSpot, impact);
+          return ms;
+        }
+      }
       if (!groundSpot) {
         const next = this.nearest(true);
         if (next) this.go(next, this.x);
@@ -3374,9 +5052,9 @@ class Pet {
   draw() {
     if (pinZone() === 'free' && (this === picked || this === pets[0]) && menuZone !== (petZone(picked) ?? petZone(pets[0]))) refreshMenu();
     if (this.mode === 'gone' || this.k < 0.02 || (!this.onWall && this.y < -14)) {
-      if (this.shown !== 'no') setLayer(this.name, { w: 0, h: 0, near: 0 });
+      if (this.shown !== 'no') setLayer(this.name, { w: 0, h: 0, near: 0, cursor: 'arrow' });
       this.mouse = null; this.hoverStart = 0; this.lastBarTurn = 0;
-      this.shown = 'no'; this.lastNear = 0; return;
+      this.shown = 'no'; this.lastNear = 0; this.lastCursor = 'arrow'; return;
     }
     const wantNear = this.barGaze ? 4000 : 110;
     if (this.lastNear === 4000 && wantNear !== 4000) {
@@ -3386,11 +5064,17 @@ class Pet {
     const rawQ = Math.abs(this.sx - this.sy) < 0.02 ? this.sx : 1 + (this.sx - 1) * 0.45;
     const q = Math.round(clamp(rawQ, 0.88, 1.15) * 33) / 33;
     const sw = CELL.w * this.k * q, sh = CELL.h * this.k * q;
-    const bare = !this.hasOrange || this.stackRider != null;
+    const root = this.stackRoot(), hangRoot = isBarHangRoot(root), isHangRider = this.mode === 'stack' && hangRoot;
+    const bare = !this.hasOrange || isHangRider || (this.stackRider != null && !hangRoot);
     const count = bare ? 0 : this.extraOranges;
-    const hatKind = !this.stackRider && now >= this.paperHatUntil ? petHat(this.i) : 'none';
+    const hatKind = !isHangRider && (!this.stackRider || hangRoot) && now >= this.paperHatUntil ? petHat(this.i) : 'none';
     const n = this.cell(), qDeg = this.angle();
     const preview = this.stackPreview && on('creative') && fxMode() !== 'off';
+    const inGlove = (this.mode === 'held' && !!this.grab) || !!this.grab?.rubbing;
+    const wantCursor = inGlove ? 'none' : 'arrow';
+    const gs = inGlove ? Math.round(clamp(58 * clamp(this.k * 1.15, 0.72, 1.12), 42, 66)) : 0;
+    const gCell = inGlove && (this.grab?.rubbing || (now - (this.grab?.heldSince || this.grab?.start || now) < 0.075)) ? 0 : 1;
+    const gRot = inGlove ? ((Math.round(clamp((this.grab?.rubbing ? Math.sin(now * 11) * 10 : this.tilt * 0.45), -14, 14) / 2) * 2 % 360) + 360) % 360 : 0;
     // 皇冠静止后不用时间作为缓存键。运动时按画布精度量化到 0.1 像素。
     let wobble = 0;
     if (count && playfulPhysics()) {
@@ -3398,43 +5082,60 @@ class Pet {
       const gain = moving ? 1 : clamp((this.crownSettleAt - now) / 0.3, 0, 1);
       if (gain) wobble = Math.round(15 * gain * Math.sin(now * 2.4 + this.i)) / 10;
     }
-    // 静止和纯平移直接比较数值，只有外观变化才拼 sprite 签名。
-    const paint = this.paint;
-    let look = this.shown;
-    if (!look || look === 'no' || paint.n !== n || paint.face !== this.face || paint.sw !== sw || paint.sh !== sh
-        || paint.deg !== qDeg || paint.bare !== bare || paint.count !== count || paint.wobble !== wobble
-        || paint.preview !== preview || paint.hatKind !== hatKind) {
-      look = `${n},${this.face},${sw.toFixed(2)},${sh.toFixed(2)},${qDeg},${bare},${count},${wobble},${preview},${hatKind}`;
-      paint.n = n; paint.face = this.face; paint.sw = sw; paint.sh = sh; paint.deg = qDeg;
-      paint.bare = bare; paint.count = count; paint.wobble = wobble; paint.preview = preview; paint.hatKind = hatKind;
-    }
     const hatH = hatKind !== 'none' && hatKind !== 'towel' ? 16 * this.k : 0;
-    paint.hatH = hatH;
     const crownH = count * 20 * this.k + hatH;
-    let lw, lh, ox, oy, vx, vy;
+    let lw, lh, ox, oy, vx, vy, gx = 0, gy = 0;
     if (this.onWall) {
-      // 左墙 +90° / 右墙 270°：四只脚严丝合缝贴在左右屏幕边沿，头朝上/下、小橘子朝屏幕内侧
+      // 左墙 +90° / 右墙 270°：四只脚严丝合缝贴在左右屏幕边沿或前一层脑门上
       const box = Math.ceil(Math.max(sw, sh) + 2 + crownH * 2);
       lw = box; lh = box;
       ox = (lw - sw) / 2; oy = (lh - sh) / 2;
       const footOff = (CELL.foot - CELL.h / 2) * this.k * q;
-      vx = this.wallDir < 0 ? (footOff - lw / 2) : (space.w - lw / 2 - footOff);
+      vx = this.x - this.wallDir * footOff - lw / 2;
       vy = this.y - lh / 2;
     } else {
       const pad = qDeg ? Math.ceil(Math.max(0, Math.hypot(sw, sh) / 2 - Math.min(sw, sh) / 2) + crownH) : 0;
+      const previewBottom = preview && hangRoot ? 26 : 0;
       lw = Math.ceil(Math.max(CELL.w * this.k, sw, preview ? 48 : 0)) + pad * 2;
-      lh = Math.ceil(Math.max(CELL.h * this.k, sh) + crownH + (preview ? 10 : 0)) + pad * 2;
-      ox = (lw - sw) / 2; oy = lh - sh - pad;
+      lh = Math.ceil(Math.max(CELL.h * this.k, sh) + crownH + (preview ? 10 : 0) + previewBottom) + pad * 2;
+      ox = (lw - sw) / 2; oy = lh - sh - pad - previewBottom;
       const footRatio = CELL.foot / CELL.h;
       vx = this.x - lw / 2;
       vy = this.y - (oy + sh * footRatio);
     }
-    if (look === this.shown && paint.vx === vx && paint.vy === vy && wantNear === this.lastNear) return;
+    if (inGlove) {
+      // 白手套捏点 1:1 锁死在真实鼠标坐标 (curX, curY)，通过并集画布盒保证绝不裁切且脚底世界锚点零漂移
+      const px = this.grab.curX, py = this.grab.curY;
+      const petL = vx, petT = vy, petR = vx + lw, petB = vy + lh;
+      const gL = px - gs * 0.45 - 2, gT = py - gs * 0.84 - 2;
+      const gR = px + gs * 0.55 + 2, gB = py + gs * 0.16 + 2;
+      vx = Math.min(petL, gL);
+      vy = Math.min(petT, gT);
+      lw = Math.ceil(Math.max(petR, gR) - vx);
+      lh = Math.ceil(Math.max(petB, gB) - vy);
+      ox += petL - vx;
+      oy += petT - vy;
+      gx = Math.round(px - vx - gs * 0.45);
+      gy = Math.round(py - vy - gs * 0.84);
+    }
+    const gloveSig = inGlove ? `${gCell}:${gRot}:${gx}:${gy}:${lw}:${lh}` : '';
+    // 静止和纯平移直接比较数值，只有外观变化才拼 sprite 签名。
+    const paint = this.paint;
+    paint.hatH = hatH;
+    let look = this.shown;
+    if (!look || look === 'no' || paint.n !== n || paint.face !== this.face || paint.sw !== sw || paint.sh !== sh
+        || paint.deg !== qDeg || paint.bare !== bare || paint.count !== count || paint.wobble !== wobble
+        || paint.preview !== preview || paint.hatKind !== hatKind || paint.gloveSig !== gloveSig) {
+      look = `${n},${this.face},${sw.toFixed(2)},${sh.toFixed(2)},${qDeg},${bare},${count},${wobble},${preview},${hatKind},${gloveSig}`;
+      paint.n = n; paint.face = this.face; paint.sw = sw; paint.sh = sh; paint.deg = qDeg;
+      paint.bare = bare; paint.count = count; paint.wobble = wobble; paint.preview = preview; paint.hatKind = hatKind; paint.gloveSig = gloveSig;
+    }
+    if (look === this.shown && paint.vx === vx && paint.vy === vy && wantNear === this.lastNear && wantCursor === this.lastCursor) return;
     paint.vx = vx; paint.vy = vy;
     const x = +vx.toFixed(1), y = +vy.toFixed(1);
-    if (look === this.shown && this.move.x === x && this.move.y === y && wantNear === this.lastNear) return;
+    if (look === this.shown && this.move.x === x && this.move.y === y && wantNear === this.lastNear && wantCursor === this.lastCursor) return;
     this.move.x = x; this.move.y = y;
-    const v = look === this.shown && wantNear === this.lastNear ? this.move : { x, y };
+    const v = look === this.shown && wantNear === this.lastNear && wantCursor === this.lastCursor ? this.move : { x, y };
     if (look !== this.shown) {
       const draw = [frame(ox, oy, sw * this.face, sh, n, qDeg, bare)];
       for (let i = 1; i <= count; i++) {
@@ -3447,33 +5148,124 @@ class Pet {
         draw.push(...hatArt(hatKind, pos.x - vx, pos.y - vy, this.k * q, qDeg, !bare));
       }
       if (preview) {
-        const head = this.headPos(), x = head.x - vx, y = head.y - vy - (bare ? 7 : 34) * this.k - crownH;
-        const r = Math.max(12, this.half * 0.6);
-        draw.push(`poly 2.2 #FFCB58 ${arcPts(x, y, r, r * 0.22, Math.PI, 2 * Math.PI)}`);
-        drawSparkle4(draw, x - r, y, 4, '#FFF1B0');
-        drawSparkle4(draw, x + r, y, 4, '#FFD769');
+        if (hangRoot) {
+          const px = this.x - vx, py = this.y - vy + 10;
+          const r = Math.max(12, this.half * 0.55);
+          draw.push(`poly 2.2 #FFCB58 ${arcPts(px, py, r, r * 0.25, 0, Math.PI)}`);
+          drawSparkle4(draw, px - r, py, 4, '#FFF1B0');
+          drawSparkle4(draw, px + r, py, 4, '#FFD769');
+        } else if (this.onWall) {
+          const head = this.headPos();
+          const px = head.x - vx - this.wallDir * (bare ? 8 : 26) * this.k, py = head.y - vy;
+          const r = Math.max(12, this.half * 0.55);
+          const a0 = this.wallDir < 0 ? -Math.PI * 0.5 : Math.PI * 0.5;
+          draw.push(`poly 2.2 #FFCB58 ${arcPts(px, py, r * 0.24, r, a0, a0 + Math.PI)}`);
+          drawSparkle4(draw, px, py - r, 4, '#FFF1B0');
+          drawSparkle4(draw, px, py + r, 4, '#FFD769');
+        } else {
+          const head = this.headPos(), hx = head.x - vx, hy = head.y - vy - (bare ? 7 : 34) * this.k - crownH;
+          const r = Math.max(12, this.half * 0.6);
+          draw.push(`poly 2.2 #FFCB58 ${arcPts(hx, hy, r, r * 0.22, Math.PI, 2 * Math.PI)}`);
+          drawSparkle4(draw, hx - r, hy, 4, '#FFF1B0');
+          drawSparkle4(draw, hx + r, hy, 4, '#FFD769');
+        }
       }
-      Object.assign(v, { w: lw, h: lh, draw, near: wantNear });
+      if (inGlove) {
+        draw.push(`sprite ${n1(gx)} ${n1(gy)} ${gs} ${gs} 2 2 ${gCell} glove.png${gRot ? ` ${gRot}` : ''}`);
+      }
+      Object.assign(v, { w: lw, h: lh, draw, near: wantNear, cursor: wantCursor });
+    } else {
+      if (wantNear !== this.lastNear) v.near = wantNear;
+      if (wantCursor !== this.lastCursor) v.cursor = wantCursor;
     }
-    else if (wantNear !== this.lastNear) v.near = wantNear;
-    this.shown = look; this.lastNear = wantNear;
+    this.shown = look; this.lastNear = wantNear; this.lastCursor = wantCursor;
     setLayer(this.name, v);
   }
-  say(text, secs = 2.4) {
+  dismissIdleTalk() {
+    if (this.talk?.idleOnly) this.talk.until = Math.min(this.talk.until, now + 0.18);
+  }
+  say(text, secs = 2.4, mood = null, idleOnly = false) {
     if (!on('talk') || this.mode === 'gone' || !space) return;
     const clean = safeText(text);
-    const w = Math.ceil([...clean].reduce((n, c) => n + (c.charCodeAt(0) > 255 ? 13 : 7.5), 28));
-    this.talk = { until: now + secs, w, clean, move: {} };
+    const kind = inferMood(clean, mood);
+    const textPx = measureTalkW(clean);
+    const hasBadge = textPx >= 32;
+    const bw = Math.ceil(clamp(textPx + (hasBadge ? 34 : 22), 54, 340));
+    const bh = 26, lw = bw + 10, lh = bh + 7;
+    this.talk = { until: now + secs, w: lw, h: lh, bw, bh, clean, mood: kind, hasBadge, idleOnly: !!idleOnly, tailSig: '', move: {} };
     this.drawTalk(true);
   }
   drawTalk(force = false) {
-    const t = this.talk, { w, clean } = t, pos = this.above(force ? {} : t.move);
+    const t = this.talk, { w, h, bw, bh, clean, mood, hasBadge } = t;
+    const pos = this.above(force ? {} : t.move);
+    const tailSig = `${pos.dir}:${pos.tBin}`;
+    const needDraw = force || tailSig !== t.tailSig;
     t.px = this.x; t.py = this.y; t.face = this.face; t.k = this.k; t.extra = this.extraOranges;
     t.wall = this.onWall; t.rider = !!this.stackRider; t.seq = spaceSeq; t.hatH = this.paint.hatH;
-    if (!force && pos.x === t.x && pos.y === t.y) return;
+    if (!needDraw && pos.x === t.x && pos.y === t.y) return;
     t.x = pos.x; t.y = pos.y;
-    if (force) Object.assign(pos, { w, h: 28, hit: false, draw: [`rect 0 0 ${w} 28 14 #FFFFFF`, `text 0 3 ${w} 22 12.5 c #4A3426 ${clean}`] });
-    setLayer(`say${this.i}`, pos);
+    const out = needDraw ? { x: pos.x, y: pos.y } : t.move;
+    if (needDraw) {
+      t.tailSig = tailSig;
+      const th = TALK_THEMES[mood] ?? TALK_THEMES.chill;
+      const bx = 5, by = pos.dir === 'up' ? 6 : 1;
+      const draw = [];
+      draw.push(`rect ${bx} ${n1(by + 1.3)} ${bw} ${bh} 13 ${th.shadow}`);
+      draw.push(`rect ${bx} ${by} ${bw} ${bh} 13 ${th.border}`);
+      const frac = 0.22 + pos.tBin * 0.14;
+      const tx = clamp(bx + bw * frac, bx + 16, bx + bw - 16);
+      if (mood === 'sleep') {
+        if (pos.dir === 'up') {
+          draw.push(`circle ${n1(tx)} ${n1(by - 2)} 2.8 ${th.border}`, `circle ${n1(tx)} ${n1(by - 2)} 1.7 ${th.bg}`);
+          draw.push(`circle ${n1(tx + 3)} ${n1(by - 5.2)} 1.7 ${th.border}`, `circle ${n1(tx + 3)} ${n1(by - 5.2)} 0.9 ${th.bg}`);
+        } else if (pos.dir === 'left') {
+          draw.push(`circle ${n1(bx - 1.8)} ${n1(by + bh * 0.54)} 2.6 ${th.border}`, `circle ${n1(bx - 1.8)} ${n1(by + bh * 0.54)} 1.5 ${th.bg}`);
+        } else if (pos.dir === 'right') {
+          draw.push(`circle ${n1(bx + bw + 1.8)} ${n1(by + bh * 0.54)} 2.6 ${th.border}`, `circle ${n1(bx + bw + 1.8)} ${n1(by + bh * 0.54)} 1.5 ${th.bg}`);
+        } else {
+          draw.push(`circle ${n1(tx)} ${n1(by + bh + 2)} 2.7 ${th.border}`, `circle ${n1(tx)} ${n1(by + bh + 2)} 1.6 ${th.bg}`);
+          draw.push(`circle ${n1(tx + 3.2)} ${n1(by + bh + 4.8)} 1.6 ${th.border}`, `circle ${n1(tx + 3.2)} ${n1(by + bh + 4.8)} 0.9 ${th.bg}`);
+        }
+      } else if (pos.dir === 'down') {
+        draw.push(`poly 3.2 ${th.border} ${n1(tx - 4.4)} ${n1(by + bh - 1.8)} ${n1(tx)} ${n1(by + bh + 4.2)} ${n1(tx + 4.4)} ${n1(by + bh - 1.8)}`);
+        draw.push(`poly 2.8 ${th.bg} ${n1(tx - 3.2)} ${n1(by + bh - 2.2)} ${n1(tx)} ${n1(by + bh + 2.5)} ${n1(tx + 3.2)} ${n1(by + bh - 2.2)}`);
+      } else if (pos.dir === 'up') {
+        draw.push(`poly 3.2 ${th.border} ${n1(tx - 4.4)} ${n1(by + 1.8)} ${n1(tx)} ${n1(by - 4.2)} ${n1(tx + 4.4)} ${n1(by + 1.8)}`);
+        draw.push(`poly 2.8 ${th.bg} ${n1(tx - 3.2)} ${n1(by + 2.2)} ${n1(tx)} ${n1(by - 2.5)} ${n1(tx + 3.2)} ${n1(by + 2.2)}`);
+      } else if (pos.dir === 'left') {
+        const ty = by + bh * 0.52;
+        draw.push(`poly 3.0 ${th.border} ${n1(bx + 1.8)} ${n1(ty - 4)} ${n1(bx - 3.6)} ${n1(ty)} ${n1(bx + 1.8)} ${n1(ty + 4)}`);
+        draw.push(`poly 2.6 ${th.bg} ${n1(bx + 2.2)} ${n1(ty - 2.8)} ${n1(bx - 2.1)} ${n1(ty)} ${n1(bx + 2.2)} ${n1(ty + 2.8)}`);
+      } else {
+        const ty = by + bh * 0.52;
+        draw.push(`poly 3.0 ${th.border} ${n1(bx + bw - 1.8)} ${n1(ty - 4)} ${n1(bx + bw + 3.6)} ${n1(ty)} ${n1(bx + bw - 1.8)} ${n1(ty + 4)}`);
+        draw.push(`poly 2.6 ${th.bg} ${n1(bx + bw - 2.2)} ${n1(ty - 2.8)} ${n1(bx + bw + 2.1)} ${n1(ty)} ${n1(bx + bw - 2.2)} ${n1(ty + 2.8)}`);
+      }
+      draw.push(`rect ${n1(bx + 1.5)} ${n1(by + 1.5)} ${n1(bw - 3)} ${n1(bh - 3)} 11.5 ${th.bg}`);
+      draw.push(`line ${n1(bx + 12)} ${n1(by + 2.6)} ${n1(bx + bw - 12)} ${n1(by + 2.6)} 1 ${th.hi}`);
+      if (hasBadge) {
+        const cx = bx + 11.5, cy = by + bh * 0.5;
+        if (mood === 'orange') {
+          draw.push(`circle ${n1(cx)} ${n1(cy + 0.6)} 3.4 ${th.badge}`);
+          draw.push(`line ${n1(cx)} ${n1(cy - 2.6)} ${n1(cx + 2.6)} ${n1(cy - 4.2)} 1.5 #58B347`);
+        } else if (mood === 'happy') {
+          draw.push(`circle ${n1(cx - 1.4)} ${n1(cy - 0.6)} 2.1 ${th.badge}`, `circle ${n1(cx + 1.4)} ${n1(cy - 0.6)} 2.1 ${th.badge}`);
+          draw.push(`poly 2.2 ${th.badge} ${n1(cx - 2.2)} ${n1(cy + 0.4)} ${n1(cx)} ${n1(cy + 3.0)} ${n1(cx + 2.2)} ${n1(cy + 0.4)}`);
+        } else if (mood === 'oops') {
+          draw.push(`line ${n1(cx)} ${n1(cy - 3.6)} ${n1(cx)} ${n1(cy + 0.6)} 2.1 ${th.badge}`);
+          draw.push(`circle ${n1(cx)} ${n1(cy + 3.2)} 1.2 ${th.badge}`);
+        } else if (mood === 'sleep') {
+          draw.push(`circle ${n1(cx - 1.5)} ${n1(cy + 1)} 2.2 ${th.badge}`, `circle ${n1(cx + 1.6)} ${n1(cy - 0.8)} 1.6 ${th.badge}`);
+        } else {
+          draw.push(`circle ${n1(cx)} ${n1(cy)} 2.8 ${th.badge}`, `circle ${n1(cx - 0.9)} ${n1(cy - 0.9)} 0.9 #FFFFFF`);
+        }
+      }
+      const textX = bx + (hasBadge ? 18.5 : 8.5);
+      const textW = bw - (hasBadge ? 26 : 17);
+      draw.push(`text ${n1(textX)} ${n1(by + 0.8)} ${n1(textW)} ${n1(bh - 2.2)} 12 c ${th.fg} ${clean}`);
+      Object.assign(out, { w, h, hit: false, draw });
+    }
+    setLayer(`say${this.i}`, out);
   }
   updateTalk() {
     const t = this.talk;
@@ -3483,31 +5275,50 @@ class Pet {
   }
   above(pos = {}) {
     const minTop = Math.max(4, barBottom(space) + 4);
-    const maxX = space.w - this.talk.w - 4;
-    let x = this.x + this.face * 20 * this.k - this.talk.w / 2;
-    const height = this.headH + 20 * this.k * this.extraOranges + (this.paint.hatH || 0);
-    let y = this.y - height - 32;
+    const maxX = Math.max(4, space.w - this.talk.w - 4);
+    let x = this.x + this.face * 18 * this.k - this.talk.w / 2;
+    const gloveH = (this.mode === 'held' && this.grab) ? 34 : 0;
+    const height = this.headH + 20 * this.k * this.extraOranges + (this.paint.hatH || 0) + gloveH;
+    let y = this.y - height - 35;
+    let dir = 'down';
     if (this.onWall) {
-      x = this.wallDir < 0 ? height + 8 : space.w - height - this.talk.w - 8;
+      const tipX = this.x - this.wallDir * height;
+      x = this.wallDir < 0 ? tipX + 6 : tipX - this.talk.w - 6;
       y = this.y - this.half - 10;
-    } else if (y < minTop + 28 || this.stackRider) {
-      const right = this.x + this.half + 8, left = this.x - this.half - 8 - this.talk.w;
-      const side = right <= maxX && (left < 4 || this.face > 0) ? right : left;
-      const sideY = side < 4 || side > maxX || this.at === 'bar' ? this.y + 8 : this.y - this.headH * 0.45 - 14;
-      const shift = this.stackRider ? 1 : ease(clamp((minTop + 28 - y) / 28, 0, 1));
+      dir = this.wallDir < 0 ? 'left' : 'right';
+    } else if (y < minTop + 28 || this.stackRider || (this.mode === 'stack' && isBarHangRoot(this.stackRoot()))) {
+      const right = this.x + this.half + 6, left = this.x - this.half - 6 - this.talk.w;
+      const goRight = right <= maxX && (left < 4 || this.face > 0);
+      const side = goRight ? right : left;
+      const underBar = side < 4 || side > maxX || (this.at === 'bar' && !this.stackHost);
+      const sideY = underBar ? this.y + 6 : this.y - this.headH * 0.48 - 16;
+      const shift = this.stackRider || (this.mode === 'stack' && isBarHangRoot(this.stackRoot())) ? 1 : ease(clamp((minTop + 28 - y) / 28, 0, 1));
       x += (side - x) * shift;
       y += (sideY - y) * shift;
+      if (shift >= 0.45) dir = underBar ? 'up' : (goRight ? 'left' : 'right');
     }
     pos.x = +clamp(x, 4, maxX).toFixed(1);
-    pos.y = +Math.max(minTop, Math.min(space.h - 32, y)).toFixed(1);
+    pos.y = +Math.max(minTop, Math.min(space.h - this.talk.h - 2, y)).toFixed(1);
+    pos.dir = dir;
+    const rel = clamp((this.x - (pos.x + 5)) / Math.max(20, this.talk.bw), 0.1, 0.9);
+    pos.tBin = clamp(Math.round((rel - 0.22) / 0.14), 0, 4);
     return pos;
   }
   drawRiders(carry = false) {
-    const carrySway = carry ? clamp(-(this.grab.vxSmooth || 0) * 0.008, -7, 7) : 0;
-    this.syncStackPos(0, carrySway);
+    const inAir = carry || !!this.towerFall;
+    const sway = carry ? (this.grab?.towerSway ?? clamp(-(this.grab?.vxSmooth || 0) * 0.008, -7, 7))
+      : this.towerFall ? clamp(-this.vx * 0.012, -10, 10) : 0;
+    const lift = carry ? (this.grab?.towerLift || 0)
+      : (this.towerFall && this.mode === 'fall') ? clamp(-this.v * 0.0035, -5, 4) : 0;
+    this.syncStackPos(0, sway, lift);
+    const wall = isWallRoot(this), barHang = isBarHangRoot(this);
     for (let up = this.stackRider; up && up.mode === 'stack'; up = up.stackRider) {
-      // 拖动中允许暂时越过顶栏，松手时再校验整座塔的高度。
-      if (!carry && up.y - up.headH - 20 * up.k * up.extraOranges < barBottom(space) + 8) { up.tumble(); break; }
+      // 拖动或整座空降中允许暂时越过边界，落稳时再校验整座塔的净空。
+      if (!inAir) {
+        if (wall && (up.y - up.half < barBottom(space) + 4 || up.y + up.half > floorY(space) - 4)) { up.tumble(); break; }
+        if (barHang && up.y > floorY(space) - 8) { up.tumble(); break; }
+        if (!wall && !barHang && up.y - up.headH - 20 * up.k * up.extraOranges < (this.at === 'bar' ? 2 : barBottom(space) + 8)) { up.tumble(); break; }
+      }
       up.draw();
       if (up.talk && up.talk.until > now) up.updateTalk();
     }
@@ -3515,12 +5326,26 @@ class Pet {
   tick() {
     if (now >= this.next) {
       const dt = Math.min(0.05, Math.max(0.001, now - (this.last ?? now)));
-      this.next = now + this.step(dt) / 1000;
+      const waitMs = this.step(dt);
+      this.next = now + waitMs / 1000;
+      // 静止/慢速待机向已有同频待机同伴对齐节拍，1 帧收敛零相位差，避免多只宠物错相把唤醒倍率乘以 N
+      if (waitMs >= 150 && (!Number.isFinite(this.until) || this.until - now > 0.35)) {
+        const stepSec = waitMs / 1000;
+        for (let pi = 0; pi < pets.length; pi++) {
+          const o = pets[pi];
+          if (o === this || o.removed || o.mode === 'gone') continue;
+          const rem = o.next - now;
+          if (rem > 0.005 && rem <= stepSec * 1.15) {
+            this.next = rem >= stepSec * 0.5 ? o.next : o.next + stepSec;
+            break;
+          }
+        }
+      }
       if (this.waveAt) this.next = Math.min(this.next, this.waveAt);
       if (this.cheerAt) this.next = Math.min(this.next, this.cheerAt);
       this.last = now;
       if (this.mode === 'held') this.followGrab();
-      else if (this.stackRider && !this.stackHost) this.drawRiders();
+      else if (this.stackRider && !this.stackHost) this.drawRiders(this.towerFall);
       this.draw();
     }
     if (!this.talk) return;
@@ -3531,6 +5356,7 @@ class Pet {
     }
   }
   gone() {
+    this.towerFall = false;
     this.removed = true; this.userMoved = false; this.mode = 'gone';
     this.detachHost(); this.scatterRiders();
     setLayer(this.name, null); setLayer(`say${this.i}`, null);
@@ -3539,6 +5365,9 @@ class Pet {
   // ----- 鼠标交互（拎甩、摇晃眩晕、滚轮缩放、连点摸头） -----
   cancelDrag() {
     stackPreview(null);
+    this.planSpot = null;
+    this.chimney = null;
+    this.towerFall = false;
     this.grab = null;
     this.userMoved = false;
     if (this.mode === 'held') {
@@ -3559,8 +5388,19 @@ class Pet {
         this.say(any([L('呼噜…橘子山…', 'Zzz... mountain of oranges...'), L('再睡五分钟…', 'Five more minutes...')]));
       } else {
         if (this.mode === 'walk' || this.mode === 'rest') this.play(['glad', 1.2], ['idle', 1]);
-        else { this.act = 'sit'; this.since = now; }
-        this.say(L('呼噜呼噜…', 'Purrr...'));
+        else { this.act = isBarHangRoot(this.stackRoot()) ? 'cling' : 'sit'; this.since = now; }
+        if (this.stackHost || this.stackRider) {
+          const root = this.stackRoot(), tower = root.tower();
+          root.swayUntil = Math.max(root.swayUntil || 0, now + 4.5);
+          for (let i = 0; i < tower.length; i++) {
+            tower[i].waveAt = now + i * 0.06;
+            tower[i].waveStrength = 0.11;
+            tower[i].next = 0;
+          }
+          this.say(L('整座塔都舒服化了 ♥', 'The whole tower is purring ♥'));
+        } else {
+          this.say(L('呼噜呼噜…', 'Purrr...'));
+        }
       }
     }
     if (!g.nextLove || now >= g.nextLove) {
@@ -3574,28 +5414,120 @@ class Pet {
     // move 和紧随它的 loop 可能同毫秒到来，只积分一次。
     if (g.followed && g.lastFollowAt === now && g.lastFollowX === g.curX && g.lastFollowY === g.curY) return;
     const dt = clamp(now - g.lastFollowAt, 0.001, 0.05);
-    const vx = (g.curX - g.lastFollowX) / dt;
-    g.lastFollowX = g.curX; g.lastFollowY = g.curY; g.lastFollowAt = now; g.followed = true;
-    const playful = playfulPhysics();
-    g.vxSmooth = playful ? vx + (g.vxSmooth - vx) * Math.exp(-16 * dt) : 0;
+    const moved = g.curX !== g.lastFollowX || g.curY !== g.lastFollowY;
+    const playful = playfulPhysics(), P = phys();
+    const prevVx = g.vxSmooth || 0, prevVy = g.vySmooth || 0;
+    let ax = 0, ay = 0, durDt = dt;
+    if (moved) {
+      const moveDt = clamp(now - (g.lastMoveAt || g.lastFollowAt), 0.008, 0.08);
+      durDt = moveDt;
+      const vx = (g.curX - g.lastFollowX) / moveDt;
+      const vy = (g.curY - g.lastFollowY) / moveDt;
+      g.lastFollowX = g.curX; g.lastFollowY = g.curY; g.lastMoveAt = now;
+      const decay = Math.exp(-16 * moveDt);
+      g.vxSmooth = vx + (prevVx - vx) * decay;
+      g.vySmooth = vy + (prevVy - vy) * decay;
+      ax = (g.vxSmooth - prevVx) / moveDt;
+      ay = (g.vySmooth - prevVy) / moveDt;
+    } else if (now - (g.lastMoveAt || g.lastFollowAt) > 0.025) {
+      const decay = Math.exp(-16 * dt);
+      g.vxSmooth = prevVx * decay;
+      g.vySmooth = prevVy * decay;
+    }
+    g.lastFollowAt = now; g.followed = true;
     if (Math.abs(g.vxSmooth) < 0.01) g.vxSmooth = 0;
+    if (Math.abs(g.vySmooth) < 0.01) g.vySmooth = 0;
+    const dragSpd = Math.hypot(g.vxSmooth, g.vySmooth), accelMag = Math.hypot(ax, ay);
     if (playful && !g.carryTower) {
       const targetDeg = clamp(-g.vxSmooth * 0.017, -22, 22);
       g.swingVel += (150 * (targetDeg - g.swingDeg) - 18 * g.swingVel) * dt;
       g.swingDeg += g.swingVel * dt;
       if (Math.abs(g.swingDeg) < 0.4 && Math.abs(g.swingVel) < 2) g.swingDeg = g.swingVel = 0;
-    } else g.swingDeg = g.swingVel = 0;
-    this.tilt = g.swingDeg;
+      g.towerSway = g.towerVel = g.towerLift = 0;
+      this.tilt = g.swingDeg;
+    } else if (playful && g.carryTower && this.stackRider) {
+      const targetSway = clamp(-g.vxSmooth * 0.013 - ax * 0.0009, -22, 22);
+      g.towerVel += (145 * (targetSway - g.towerSway) - 16 * g.towerVel) * dt;
+      g.towerSway += g.towerVel * dt;
+      if (Math.abs(g.towerSway) < 0.25 && Math.abs(g.towerVel) < 1.5) g.towerSway = g.towerVel = 0;
+      const vEx = Math.abs(g.vySmooth) > 260 ? g.vySmooth - Math.sign(g.vySmooth) * 260 : 0;
+      const aEx = Math.abs(ay) > 1800 ? ay - Math.sign(ay) * 1800 : 0;
+      const targetLift = clamp(-vEx * 0.0055 - aEx * 0.0005, -7.5, 6.5);
+      g.towerLift += (targetLift - g.towerLift) * Math.min(1, 18 * dt);
+      if (Math.abs(g.towerLift) < 0.2) g.towerLift = 0;
+      g.swingDeg = g.swingVel = 0;
+      this.tilt = this.onWall ? 0 : clamp(g.towerSway * 0.42, -12, 12);
+    } else {
+      this.tilt = g.swingDeg = g.swingVel = g.towerSway = g.towerVel = g.towerLift = 0;
+    }
     const t = ease(clamp((now - g.heldSince) / 0.12, 0, 1));
-    this.x = g.curX + g.grabOffX * (1 - t);
+    const scruffDx = g.carryTower ? 0 : this.face * 20 * this.k;
+    this.x = g.curX + g.grabOffX * (1 - t) + scruffDx * t;
     this.y = g.carryTower
-      ? Math.min(space ? floorY(space) : Infinity, g.curY + g.grabOffY)
-      : g.curY + g.grabOffY * (1 - t) + 88 * this.k * t;
+      ? (g.carryZone === 'wall'
+        ? clamp(g.curY + g.grabOffY, barBottom(space) + this.half + 8, floorY(space) - this.half - 8)
+        : Math.min(space ? floorY(space) : Infinity, g.curY + g.grabOffY))
+      : g.curY + g.grabOffY * (1 - t) + 84 * this.k * t;
     if (g.carryTower && this.stackRider) this.drawRiders(true);
+    // 快拖/急甩时头顶橘子沿鼠标切线速度物理甩飞（需连续 >=2 帧且持续 >=55ms，防单帧 IPC 跳变误触）
+    const orangeHit = playful && now - g.heldSince >= 0.045
+      && (dragSpd >= P.orangeFlingV || (dragSpd >= P.orangeFlingV * 0.72 && accelMag >= P.orangeFlingV * 18));
+    if (moved) {
+      g.fastOrangeDur = orangeHit ? (g.fastOrangeDur || 0) + durDt : Math.max(0, (g.fastOrangeDur || 0) - durDt * 2.5);
+      g.fastOrangeHits = orangeHit ? (g.fastOrangeHits || 0) + 1 : 0;
+    }
+    if (orangeHit && (g.fastOrangeHits || 0) >= 2 && g.fastOrangeDur >= 0.055 && now >= (g.nextOrangeFlingAt || 0)) {
+      let carrier = this;
+      if (g.carryTower && this.stackRider) {
+        const top = towerTop(this);
+        carrier = (top.hasOrange || top.extraOranges) ? top : this;
+      }
+      if ((carrier.hasOrange || carrier.extraOranges) && carrier.flingHeadOrange(g.vxSmooth, g.vySmooth)) {
+        g.nextOrangeFlingAt = now + 0.14;
+        g.fastOrangeDur = 0; g.fastOrangeHits = 0;
+        carrier.draw();
+      }
+    }
+    // 端塔快甩时按离心力自顶向下逐层甩出，极端剧烈摇晃才整座散架
+    if (g.carryTower && this.stackRider && now - g.heldSince >= 0.06) {
+      if (!playful) {
+        if (dragSpd >= 2400) {
+          g.carryTower = false; this.wallDir = 0;
+          this.scatterRiders(g.vxSmooth * 0.4);
+        }
+      } else if (dragSpd >= P.collapseV || this.shakeLog.length >= 6) {
+        g.carryTower = false; this.wallDir = 0;
+        this.scatterRiders(g.vxSmooth * 0.48);
+        this.say(L('端不稳全散架啦！', 'Whoa, whole tower scattered!'));
+      } else {
+        const peelHit = dragSpd >= P.peelV || (dragSpd >= P.peelV * 0.78 && accelMag >= P.peelV * 18);
+        if (moved) {
+          g.fastPeelDur = peelHit ? (g.fastPeelDur || 0) + durDt : Math.max(0, (g.fastPeelDur || 0) - durDt * 2.5);
+          g.fastPeelHits = peelHit ? (g.fastPeelHits || 0) + 1 : 0;
+        }
+        if (((peelHit && (g.fastPeelHits || 0) >= 2 && g.fastPeelDur >= 0.055) || this.shakeLog.length >= 4) && now >= (g.nextPeelAt || 0)) {
+          g.nextPeelAt = now + 0.16;
+          g.fastPeelDur = 0; g.fastPeelHits = 0;
+          const spire = towerTop(this);
+          if (spire !== this) {
+            if (spire.hasOrange || spire.extraOranges) spire.flingHeadOrange(g.vxSmooth, g.vySmooth);
+            spire.lastHitBy = now;
+            for (const m of this.tower()) m.lastHitBy = now;
+            spire.detachHost();
+            const dir = Math.sign(g.vxSmooth) || this.face;
+            spire.tumble(clamp(g.vxSmooth * 0.58 + dir * 135, -P.maxV, P.maxV), clamp(g.vySmooth * 0.46 - 210, -P.maxV, P.maxV));
+            spire.spinV = dir * rand(380, 560);
+            spire.say(pickLine('tower_peel', [L('抓不住甩飞啦——！', 'Flung off the top!'), L('离心力太强啦！', 'Too much G-force!'), L('芜湖起飞！', 'Wheee, airborne!')]), 1.4);
+            if (!this.stackRider) { g.carryTower = false; this.wallDir = 0; }
+          }
+        }
+      }
+    }
     if (!g.carryTower && toys.length && on('creative')) {
       for (let i = 0; i < toys.length; i++) {
         const o = toys[i];
-        if (o.grab || Math.hypot(o.x - this.x, o.y - (this.y - this.headH * 0.58)) > this.half * 0.85 + o.r) continue;
+        if (o.grab || (o.poppedBy === this && now - o.born < 0.45)
+            || Math.hypot(o.x - this.x, o.y - (this.y - this.headH * 0.58)) > this.half * 0.85 + o.r) continue;
         this.squash(1.12, 0.88);
         if (!this.hasOrange) {
           removeOrange(o); this.restoreOrange();
@@ -3637,6 +5569,20 @@ class Pet {
     const lastAng = prev?.ang;
     const sample = this.nearSample ??= {};
     sample.x = e.x; sample.y = e.y; sample.t = now; sample.ang = radius < 12 ? undefined : ang;
+    // 顶栏「水豚风铃」拨动摇摆：鼠标滑过悬垂吊塔任一成员，整串产生阻尼钟摆晃动与音符
+    if (on('creative') && !this.grab && this.mode === 'stack' && isBarHangRoot(this.stackRoot()) && dt >= 0.008 && dt <= 0.16 && Math.abs(dx) >= 10) {
+      const root = this.stackRoot();
+      if (now >= (root.nextChimeAt || 0)) {
+        root.nextChimeAt = now + 1.8;
+        root.chimeAmp = clamp((root.chimeAmp || 0) + clamp(Math.abs(dx) * 0.24, 3.2, 8.5), 3.2, 10.5);
+        root.swayUntil = Math.max(root.swayUntil || 0, now + 4.5);
+        root.next = 0;
+        const tip = towerTop(root);
+        spawnFx('love', tip.x, tip.y - tip.headH * 0.4, { combo: 4 });
+        tip.say(pickLine('chime', [L('叮铃铃～水豚风铃 ♪', 'Ding-a-ling~ capy wind-chime ♪'), L('秋千荡起来咯～', 'Swinging on the breeze~')]), 1.6);
+      }
+      return;
+    }
     if (!on('creative') || this.grab || this.mode !== 'rest' || this.at === 'bar' || this.act === 'sleep'
         || this.catchTarget || this.lureToy || inFormation(this)) {
       this.orbitSum = 0; sample.ang = undefined; return;
@@ -3650,10 +5596,11 @@ class Pet {
         spawnFx('wind', this.x, this.y - this.headH * 0.55, { vx: dir * 600, vy: 0 });
         if (speed >= 2900 && playfulPhysics() && this.blowOrange(dir)) assignOranges(false, this);
         if (!this.stackRider) { this.face = dir; this.play(['shake'], ['idle', 1]); }
+        else this.swayUntil = Math.max(this.swayUntil || 0, now + 4.5);
         this.say(any([L('呼——好快的鼠标风！', 'Whoosh— fast cursor breeze!'), L('刚刚什么嗖一下飞过去了？', 'What just zipped by?')]), 1.4);
       }
     }
-    if (this.stackHost || this.stackRider || !stackSurface(this.at) || now < this.nextOrbitAt
+    if (this.stackHost || this.stackRider || !flatSurface(this.at) || now < this.nextOrbitAt
         || lastAng == null || dt > 0.35 || radius < 12 || now - this.orbitStart > 1.5) {
       this.orbitStart = now; this.orbitSum = 0; return;
     }
@@ -3721,7 +5668,9 @@ class Pet {
       if (liveLayers.has(this.name)) layerZ.set(this.name, ++zSerial);
       if (this.stackRider) ensureStackZ(this.stackRoot());
       this.grab = { x: e.x, y: e.y, start: now, travel: 0, curX: e.x, curY: e.y, shakeX: e.x,
-        vxSmooth: 0, swingDeg: 0, swingVel: 0, lastFollowAt: now, lastFollowX: e.x, velocity: {}, carryTower: false,
+        vxSmooth: 0, vySmooth: 0, swingDeg: 0, swingVel: 0, towerSway: 0, towerVel: 0, towerLift: 0,
+        lastFollowAt: now, lastMoveAt: now, lastFollowX: e.x, lastFollowY: e.y, nextOrangeFlingAt: 0, nextPeelAt: 0,
+        velocity: {}, carryTower: false,
         grabOffX: this.x - e.x, grabOffY: this.y - e.y, maxRadius: 0,
         path: [{ x: e.x, y: e.y, t: now }], dizzy: false };
       if (inFormation(this)) formation = null;
@@ -3743,7 +5692,12 @@ class Pet {
         if (this.stackRider && on('creative')) {
           const P = phys(), tv = throwVel(g.path, e.x, e.y, P.gain, P.maxV, g.velocity);
           const initSpd = Math.hypot(tv.vx, tv.vy) || (radius / Math.max(0.025, now - g.start)) * P.gain;
-          g.carryTower = initSpd < 780;
+          g.carryTower = initSpd < 1750;
+          if (g.carryTower) {
+            g.carryZone = this.at;
+            g.carryWallDir = this.wallDir;
+            g.carryBarK = this.k;
+          }
         }
         this.detachHost();
         if (g.carryTower) {
@@ -3755,14 +5709,17 @@ class Pet {
         this.dreaming = false;
         this.spinV = this.tilt = this.rollUntil = this.kickAt = 0;
         this.userMoved = true;
-        Object.assign(this, { mode: 'held', at: null, id: undefined, trip: null, then: null, meet: null, chaseToy: null, goal: undefined, plan: [], k: this.fullK, act: 'held', since: now, back: false, barBroken: false, bounces: 0, maxImpactV: 0 });
+        const keepK = g.carryTower && g.carryZone === 'bar' && !space?.bar?.low ? g.carryBarK : this.fullK;
+        Object.assign(this, { mode: 'held', at: null, id: undefined, trip: null, then: null, meet: null, chaseToy: null, goal: undefined, plan: [], k: keepK, act: 'held', since: now, back: false, barBroken: false, bounces: 0, maxImpactV: 0 });
+        if (!(g.carryTower && g.carryZone === 'wall')) this.wallDir = 0;
         this.winBroken.clear();
-        this.say(g.carryTower ? any([L('端稳咯～', 'Steady now~'), L('整座搬家！', 'Moving the whole tower!')])
-          : any([L('欸？', 'Eh?'), L('飞起来了', 'I can fly')]), 1.4);
+        this.say(g.carryTower ? pickLine('carry_tower', [L('端稳咯～', 'Steady now~'), L('整座搬家！', 'Moving the whole tower!'), L('轻拿轻放，别散架～', 'Handle with care~')])
+          : pickLine('grab_pet', [L('欸？', 'Eh?'), L('飞起来了', 'I can fly'), L('抓住后颈皮啦', 'Grabbed by the scruff!'), L('带我去哪逛？', 'Where are we going?')]), 1.4);
       }
       const prevX = g.shakeX;
       this.followGrab();
       if (g.carryTower && this.stackRider) ensureStackZ(this);
+      else accumSpin(g, e.x, e.y, { x: this.x, y: this.y - this.headH * 0.6 });
       recordMove(g.path, e);
       // 快速左右摇晃触发头晕吐槽
       while (this.shakeLog.length && now - this.shakeLog[0].t >= 0.65) this.shakeLog.shift();
@@ -3778,14 +5735,6 @@ class Pet {
             spawnFx('dizzy', this.x, this.y - this.headH - 10);
             this.say(any([L('别晃啦头晕…', 'Stop shaking...'), L('橘子要掉啦！', 'My orange!'), L('天旋地转…', 'Spinning...')]), 1.6);
           }
-        }
-      }
-      if (g.carryTower && this.stackRider) {
-        const P = phys(), tv = throwVel(g.path, e.x, e.y, P.gain, P.maxV, g.velocity);
-        if (Math.hypot(tv.vx, tv.vy) >= 1150 || this.shakeLog.length >= 4) {
-          g.carryTower = false;
-          this.scatterRiders(tv.vx * 0.55);
-          this.say(L('端不稳塌啦！', 'Whoa, tower tip-over!'));
         }
       }
     }
@@ -3805,12 +5754,14 @@ class Pet {
       const speed = Math.hypot(vx, vy);
       if (g.carryTower && this.stackRider) {
         const subTower = this.tower();
-        const host = speed < 720 && stackPreview(this, e.x, e.y);
+        const host = speed < 860 && stackPreview(this, e.x, e.y);
         stackPreview(null);
         if (host && host.stackDepth() + 1 + subTower.length <= 5 && this.attachToStack(host, true)) return;
         this.grab = null;
-        if (speed < 620 && this.landTower(subTower)) return;
-        this.scatterRiders(vx * 0.5);
+        if (speed < 720 && this.landTower(subTower, e.y)) return;
+        if (speed < 1320) return this.dropTower(vx, vy, true);
+        this.wallDir = 0;
+        this.scatterRiders(vx * 0.55);
         return this.tumble(vx, vy, true);
       }
       this.grab = null;
@@ -3826,15 +5777,19 @@ class Pet {
       }
       // 轻拖贴近左右屏边松手时直接抱住侧屏壁，固定开关开着则顺便把固定区切到屏边
       const edgeMargin = this.half + 24;
-      if (P.wallCling > 0 && (this.x <= edgeMargin || this.x >= space.w - edgeMargin)
+      if (P.wallCling > 0 && (this.x <= edgeMargin || e.x <= edgeMargin || this.x >= space.w - edgeMargin || e.x >= space.w - edgeMargin)
           && this.y > top + 24 && this.y < floorY(space) - 24 && speed < 420) {
-        const dir = this.x <= edgeMargin ? -1 : 1;
+        const dir = Math.min(this.x, e.x) <= edgeMargin ? -1 : 1;
         this.y = this.y - this.headH * 0.5;
         this.clingWall(dir);
         return;
       }
       this.tumble(vx, vy, true);
-      if (g.dizzy) this.maxImpactV = P.hardV + 200;
+      if (g.charged && speed > 260 && playfulPhysics()) {
+        this.spinV = g.charged * 1360;
+        this.maxImpactV = P.hardV + 200;
+        this.say(L('无敌风火轮飞豚——！', 'Super windmill capy—!'), 1.5, 'oops');
+      } else if (g.dizzy) this.maxImpactV = P.hardV + 200;
     }
   }
   melt() {
@@ -3862,12 +5817,90 @@ class Pet {
     this.then = null;
     const attached = this.mode === 'stack' || this.mode === 'wallcling';
     if (this.act === 'sleep' && !attached) {
+      if (on('creative')) spawnFx('bubble_pop', this.x + this.face * this.half * 0.72, this.y - this.headH * 0.62);
       this.play(['shake'], ['idle', 1.2]);
-      this.say(L('唔…刚梦到大橘子…', 'Mmm... dreamed of big oranges...'));
+      this.say(pickLine('wake_bubble', [L('啪！大橘子美梦泡破啦…', 'Pop! My giant orange dream bubble...'), L('唔…刚梦到温泉橘子山…', 'Mmm... dreamed of hot-spring oranges...')]));
+      return;
+    }
+    // 双击顶栏单只水豚 -> 360° 高台花式跳水（固定顶栏时原地小空翻）
+    if (this.patCount === 2 && dtPat > 0.03 && dtPat < 0.34 && playfulPhysics()
+        && this.at === 'bar' && this.mode === 'rest' && !this.stackRider && !this.stackHost) {
+      if ((on('floor_top') || pinZone() === 'floor') && pinZone() !== 'bar') {
+        this.userMoved = false;
+        this.planSpot = null;
+        Object.assign(this, {
+          mode: 'fall', act: 'hop', at: null, id: undefined, trip: null, then: null, meet: null,
+          plan: [], goal: undefined, vx: this.face * rand(115, 235), v: 155, spinV: this.face * 640,
+          since: now, back: false, bounces: 0, maxImpactV: 0, barBroken: true,
+        });
+        this.winBroken.clear();
+        spawnFx('splash', this.x, this.y, { dir: this.face });
+        this.say(pickLine('bar_dive', [L('高台三周半跳水！', '360 high-dive from the bar!'), L('下面快接住我——！', 'Catch me down below—!')]), 1.5);
+        return;
+      }
+      if (this.here) {
+        const from = { x: this.x, y: this.y };
+        this.trip = { from, to: from, h: 18, p: this.here, k: this.k, t: now, dur: 0.36, backflip: -this.face };
+        Object.assign(this, { mode: 'hop', act: 'hop', since: now, back: false, plan: [], next: 0 });
+        spawnFx('crown_pop', this.x, this.y - this.headH * 0.5);
+        this.say(L('顶栏原地小空翻！', 'Tiny top-bar backflip!'), 1.3);
+        return;
+      }
+    }
+    // 双击顶栏「猴子捞月」吊塔最底端 -> 秋千体操脱手空翻！
+    if (this.patCount === 2 && dtPat > 0.03 && dtPat < 0.34 && playfulPhysics()
+        && this.mode === 'stack' && !this.stackRider && isBarHangRoot(this.stackRoot())) {
+      const root = this.stackRoot(), dir = Math.sign(Math.sin(now * 5.6 + root.i)) || this.face;
+      const sx = this.x, sy = this.y;
+      this.detachHost();
+      this.tumble(dir * rand(210, 340), -rand(190, 280));
+      this.spinV = dir * 680;
+      this.lastHitBy = now;
+      root.chimeAmp = 6.5;
+      root.swayUntil = Math.max(root.swayUntil || 0, now + 4.5);
+      for (const m of root.tower()) { m.lastHitBy = now; m.waveAt = now + 0.04; m.waveStrength = 0.16; m.next = 0; }
+      spawnFx('crown_pop', sx, sy - this.headH * 0.4);
+      this.say(L('秋千体操下法，满分！', 'Trapeze dismount, 10/10!'), 1.5);
+      return;
+    }
+    // 双击地面/窗顶竖塔塔尖 -> 人肉蹦床原地 360° 后空翻稳稳落回塔尖！
+    if (this.patCount === 2 && dtPat > 0.03 && dtPat < 0.34 && playfulPhysics()
+        && this.mode === 'stack' && !this.stackRider && !this.onWall && !isBarHangRoot(this.stackRoot())
+        && this.y - this.headH - 54 >= barBottom(space) + 6) {
+      const host = this.stackHost, root = this.stackRoot(), wasManual = this.manualStack;
+      const from = { x: this.x, y: this.y };
+      root.tower().forEach((m, idx) => {
+        if (m !== this) { m.waveAt = now + idx * 0.03; m.waveStrength = 0.16; m.next = 0; }
+      });
+      this.detachHost();
+      this.trip = {
+        from, to: { ...from }, h: 52, stackTarget: host, manual: wasManual, backflip: -this.face,
+        k: this.k, p: { at: root.at, id: root.id, k: this.fullK }, t: now, dur: 0.48,
+      };
+      Object.assign(this, { mode: 'hop', act: 'hop', since: now, back: false, plan: [], next: 0 });
+      spawnFx('crown_pop', from.x, from.y - this.headH * 0.5);
+      this.say(L('塔尖蹦床后空翻！', 'Tower-top trampoline flip!'), 1.5);
+      return;
+    }
+    // 双击侧壁横塔最外侧塔尖 -> 360° 旋转跳板弹射跳水！
+    if (this.patCount === 2 && dtPat > 0.03 && dtPat < 0.34 && playfulPhysics()
+        && this.mode === 'stack' && !this.stackRider && this.onWall) {
+      const root = this.stackRoot(), dir = -root.wallDir;
+      this.detachHost();
+      this.wallDir = 0;
+      const sx = this.x, sy = this.y + this.half * 0.3;
+      this.x = sx; this.y = sy;
+      this.tumble(dir * rand(380, 520), -rand(380, 480));
+      this.spinV = dir * 720;
+      this.lastHitBy = now;
+      spawnFx('crown_pop', sx, sy - this.headH * 0.4);
+      root.swayUntil = Math.max(root.swayUntil || 0, now + 4.5);
+      for (const m of root.tower()) { m.lastHitBy = now; m.waveAt = now + 0.04; m.waveStrength = 0.18; m.next = 0; }
+      this.say(L('跳板跳水满分！', 'Springboard dive 10/10!'), 1.6);
       return;
     }
     if (this.patCount === 2 && dtPat > 0.03 && dtPat < 0.34 && playfulPhysics() && this.mode === 'rest'
-        && !this.stackRider && !this.stackHost && stackSurface(this.at) && this.here && this.y - this.headH - 56 >= barBottom(space) + 8) {
+        && !this.stackRider && !this.stackHost && flatSurface(this.at) && this.here && this.y - this.headH - 56 >= barBottom(space) + 8) {
       const from = { x: this.x, y: this.y };
       this.trip = { from, to: from, h: Math.min(48, this.headH * 0.55), p: this.here, k: this.k, t: now, dur: 0.44, backflip: -this.face };
       this.mode = 'hop'; this.act = 'hop'; this.since = now; this.back = false; this.plan = []; this.next = 0;
@@ -3877,7 +5910,8 @@ class Pet {
     }
     if (this.patCount >= 5 && on('creative')) return this.melt();
     if (this.stackHost || this.stackRider) {
-      const tower = this.stackRoot().tower();
+      const root = this.stackRoot(), tower = root.tower();
+      root.swayUntil = Math.max(root.swayUntil || 0, now + 4.5);
       for (const m of tower) {
         if (m === this) continue;
         const dist = Math.abs(m.stackDepth() - this.stackDepth());
@@ -3888,7 +5922,14 @@ class Pet {
     }
     if (attached) {
       if (this.patCount >= 3 && on('creative')) spawnFx('love', this.x, this.y - this.headH, { combo: this.patCount });
-      this.say(this.mode === 'wallcling' ? L('挂着也能摸～', 'Wall pets~') : (this.patCount >= 3 ? L('高处摸摸 ♥', 'Up-high pets ♥') : L('嘿嘿', 'Hehe')));
+      const msg = this.mode === 'wallcling'
+        ? pickLine('pat_wall', [L('挂在屏边也能被rua到～', 'Mid-wall pets~'), L('抓稳墙呢，轻点挠痒！', 'Holding the wall, no tickling!')])
+        : isBarHangRoot(this.stackRoot())
+          ? L('半空荡秋千也能摸头 ♥', 'Mid-air swing pets ♥')
+          : this.stackRider
+            ? (this.stackHost ? L('夹心层表示很稳！', 'Middle sandwich layer is steady!') : L('托着大家呢，轻点挠痒～', 'Holding the tower, no tickling~'))
+            : (this.patCount >= 3 ? L('山顶VIP摸头位 ♥', 'VIP spire head-pats ♥') : L('高处视野好，摸摸舒服～', 'Great view & nice pats~'));
+      this.say(msg, 1.8, this.patCount >= 3 ? 'happy' : 'chill');
       return;
     }
     // 已经在播开心动作时只顺延收尾时间，不打断重播第 0 帧
@@ -3898,10 +5939,11 @@ class Pet {
       this.play(['glad', 1.05], ['idle', 1.2]);
     }
     if (this.patCount >= 3 && on('creative')) {
+      if (this.patCount === 3) triggerMexicanWave(this);
       if (this.patCount === 3 || this.patCount % 3 === 0) spawnFx('love', this.x, this.y - this.headH, { combo: this.patCount });
-      this.say(any([L('呼噜呼噜 ♪', 'Purr purr ♪'), L('好舒服呀 ♥', 'So comfy ♥'), L('再多摸会儿～', 'More pets~')]));
+      this.say(pickLine('pat_combo', [L('呼噜呼噜好开心 ♪', 'Happy purr purr ♪'), L('贴贴！心情 +100 ♥', 'Pets! Mood +100 ♥'), L('再多摸会儿我也不会走～', 'More pets~ staying right here')]), 1.8, 'happy');
     } else {
-      this.say(any([L('嘿嘿', 'Hehe'), L('舒服～', 'Nice~'), L('嗯嗯', 'Mhm~'), L('眯会儿眼', 'Cozy~')]));
+      this.say(pickLine('pat_once', [L('贴贴！心情 +1', 'Pets! Mood +1'), L('摸头杀最受用啦', 'Head pats are the best'), L('尾巴都要摇起来啦～', 'Happy capy noises~'), L('再摸一下也不是不行～', 'One more pat is fine~')]), 1.6, 'happy');
     }
   }
   eat() {
@@ -3925,10 +5967,14 @@ class Pet {
       if (!space || this.mode === 'gone') return;
       this.then = null;
       this.chaseToy = null;
-      const dir = this.x < space.w / 2 ? -1 : 1;
+      let dir = this.x < space.w / 2 ? -1 : 1;
+      const sideLoad = d => pets.filter(o => o !== this && !o.removed && !o.stackHost
+        && ((o.onWall && o.wallDir === d) || o.trip?.wallTarget?.dir === d || o.planWall?.dir === d)).length;
+      if (sideLoad(dir) >= 3 && sideLoad(-dir) < sideLoad(dir)) dir = -dir;
       const topY = barBottom(space) + this.half + 40, botY = floorY(space) - this.half - 60, midY = (topY + botY) / 2;
       if (!quiet) this.say(any([L('去爬屏边！', 'To the wall!'), L('走壁去咯', 'Climbing!')]), 1.3);
-      const goalY = this.y > midY ? rand(topY, midY - 40) : rand(midY + 40, botY);
+      const rawGoalY = this.y > midY ? rand(topY, midY - 40) : rand(midY + 40, botY);
+      const goalY = this.wallSlot(dir, rawGoalY, 1.08);
       this.hopToWall(dir, goalY);
       return;
     }
@@ -3986,15 +6032,42 @@ function loop() {
   timer = setTimeout(loop, clamp(Math.min(petWait, fxWait, toyWait, formation ? 32 : 1000), minWait, 1000));
 }
 
-function herd() {
+function herd(randomizeNew = false) {
   // 缩减数量时若会删掉捕获鼠标的图层，等 up/cancel 再完成这次缩减。
   let n = count();
-  for (const p of pets) if (p.grab || capturedLayers.has(p.name) || p.mode === 'held' || p.stackRoot().grab?.carryTower) n = Math.max(n, p.i + 1);
+  for (const p of pets) if (p.grab || capturedLayers.has(p.name) || p.mode === 'held' || p.stackRoot().grab?.carryTower || p.stackRoot().towerFall) n = Math.max(n, p.i + 1);
   if (formation && n !== pets.length) formation = null;
   while (pets.length > n) pets.pop().gone();
   // 扩容前先按新宠物数裁剪多余橘子，确保新增宠物渲染前就严守 15/16 图层上限
   trimOranges(maxToys(n));
-  while (pets.length < n) pets.push(new Pet(pets.length));
+  const sizeBase = clamp(Number(opt('size', 112)) || 112, 40, 220) / CELL.w;
+  while (pets.length < n) {
+    const p = new Pet(pets.length);
+    if (randomizeNew && space) {
+      const tiers = [
+        [0.60, 0.70],
+        [0.74, 0.85],
+        [0.92, 1.04],
+        [1.12, 1.24],
+        [1.28, 1.40],
+      ];
+      const existingBuilds = pets.map(o => o.fullK / Math.max(0.01, sizeBase));
+      let bestTier = any(tiers), bestDist = -1;
+      for (const tier of tiers) {
+        const mid = (tier[0] + tier[1]) * 0.5;
+        const minDist = existingBuilds.length
+          ? Math.min(...existingBuilds.map(b => Math.abs(b - mid)))
+          : rand(0, 1);
+        const jitter = minDist + rand(0, 0.12);
+        if (jitter > bestDist) { bestDist = jitter; bestTier = tier; }
+      }
+      const targetBuild = rand(bestTier[0], bestTier[1]);
+      p.scaleMul = clamp(targetBuild / BUILD[p.i], 0.6, 1.65);
+      p.k = p.fullK;
+      p.greetSize = targetBuild;
+    }
+    pets.push(p);
+  }
   if (!pets.includes(picked)) picked = pets[0];
 }
 const wake = () => { for (const p of pets) p.next = 0; loop(); };
@@ -4002,7 +6075,7 @@ const wake = () => { for (const p of pets) p.next = 0; loop(); };
 // 固定区是全局设置。先刷新每只的可用落点，再让同伴跟随，不能打断正在拖放的那只。
 function settlePets(zone = 'free', except = null) {
   for (const p of pets) {
-    if (p === except || p.grab || p.stackRoot().grab?.carryTower) continue;
+    if (p === except || p.grab || p.stackRoot().grab?.carryTower || p.stackRoot().towerFall) continue;
     p.settle();
     if (zone === 'free' || p.userMoved || p.mode === 'gone') continue;
     if (p.mode === 'walk' || p.mode === 'rest') p.then = null;
@@ -4040,18 +6113,38 @@ function startTrain(pet, q) {
 function stackPreview(rider, cursorX = rider?.grab?.curX, cursorY = rider?.grab?.curY) {
   let best = null, dist = Infinity;
   if (rider && on('creative')) for (const root of pets) {
-    if (root.stackHost || root === rider || root.mode !== 'rest') continue;
+    if (root.stackHost || root === rider || (root.at === 'wall' ? root.mode !== 'wallcling' : root.mode !== 'rest')) continue;
     const top = towerTop(root);
     if (!rider.fitsStack(top)) continue;
     const seat = stackSeat(top, rider, rider.seat), dx = rider.x - seat.x, dy = rider.y - seat.y;
-    const feet = Math.abs(dx) <= Math.max(top.half + rider.half * 0.85, 58) && dy >= -72 && dy <= 52;
-    let score = feet ? Math.hypot(dx, dy) : Infinity;
-    // 指向任一层的身体，都只把落点标在塔尖。
-    if (Number.isFinite(cursorX) && Number.isFinite(cursorY)) for (let p = root; p; p = p.stackRider) {
-      const headY = p === top ? seat.y : p.y - (SEATS[p.act] ?? SEATS.sitting)[0] * p.k;
-      if (Math.abs(cursorX - p.x) <= Math.max(p.half * 1.45, 54)
-          && cursorY >= headY - (p === top ? 84 : 0) && cursorY <= p.y - p.headH * 0.1) {
-        score = Math.min(score, Math.hypot(cursorX - p.x, cursorY - headY));
+    const wall = root.at === 'wall', barHang = isBarHangRoot(root);
+    let score = Infinity;
+    if (wall) {
+      if (Math.abs(dx) <= 78 && Math.abs(dy) <= Math.max(top.half + rider.half * 0.85, 62)) score = Math.hypot(dx, dy);
+      if (Number.isFinite(cursorX) && Number.isFinite(cursorY)) for (let p = root; p; p = p.stackRider) {
+        const tipX = p.x - p.wallDir * p.headH;
+        const loX = Math.min(p.x, tipX) - (p === top ? 48 : 16), hiX = Math.max(p.x, tipX) + (p === top ? 48 : 16);
+        if (cursorX >= loX && cursorX <= hiX && Math.abs(cursorY - p.y) <= Math.max(p.half * 1.4, 54)) {
+          score = Math.min(score, Math.hypot(cursorX - seat.x, cursorY - seat.y));
+        }
+      }
+    } else if (barHang) {
+      if (Math.abs(dx) <= Math.max(top.half + rider.half * 0.9, 58) && dy >= -60 && dy <= 76) score = Math.hypot(dx, dy);
+      if (Number.isFinite(cursorX) && Number.isFinite(cursorY)) {
+        if (Math.abs(cursorX - root.x) <= Math.max(top.half * 1.6, 56) && cursorY >= space.bar.y && cursorY <= seat.y + 48) {
+          score = Math.min(score, Math.hypot(cursorX - seat.x, cursorY - seat.y));
+        }
+      }
+    } else {
+      const feet = Math.abs(dx) <= Math.max(top.half + rider.half * 0.85, 58) && dy >= -72 && dy <= 52;
+      if (feet) score = Math.hypot(dx, dy);
+      // 指向任一层的身体，都只把落点标在塔尖。
+      if (Number.isFinite(cursorX) && Number.isFinite(cursorY)) for (let p = root; p; p = p.stackRider) {
+        const headY = p === top ? seat.y : p.y - (SEATS[p.act] ?? SEATS.sitting)[0] * p.k;
+        if (Math.abs(cursorX - p.x) <= Math.max(p.half * 1.45, 54)
+            && cursorY >= headY - (p === top ? 84 : 0) && cursorY <= p.y - p.headH * 0.1) {
+          score = Math.min(score, Math.hypot(cursorX - p.x, cursorY - headY));
+        }
       }
     }
     if (score < dist) { best = top; dist = score; }
@@ -4064,18 +6157,25 @@ function stackPreview(rider, cursorX = rider?.grab?.curX, cursorY = rider?.grab?
 
 function shuffleTower(root) {
   const tower = root.tower();
-  if (tower.length < 2 || !root.here || tower.some(p => p.grab || capturedLayers.has(p.name))) return;
+  const wall = root.at === 'wall', barHang = isBarHangRoot(root);
+  if (tower.length < 2 || (!wall && !root.here) || tower.some(p => p.grab || capturedLayers.has(p.name))) return;
   const order = [...tower.slice(1), root], newBase = order[0];
-  if (!fitsTowerAt(order, root.y)) return;
+  if (!fitsTowerAt(order, root.y, root.at)) return;
   if (inFormation(root)) formation = null;
+  const barK = root.at === 'bar' ? root.k : null;
   // 先换完整条链，再弹出橘子。分派追逐时不能把任何一层当成空闲同伴。
-  Object.assign(newBase, { at: root.at, id: root.id, x: root.x, y: root.y, places: root.places, winAnchor: root.winAnchor });
+  Object.assign(newBase, { at: root.at, id: root.id, x: root.x, y: root.y, places: root.places, winAnchor: root.winAnchor, wallDir: root.wallDir, face: wall ? root.face : newBase.face });
   root.winAnchor = null;
   for (let i = 0; i < order.length; i++) {
     const p = order[i];
     p.stackHost = order[i - 1] ?? null;
     p.stackRider = order[i + 1] ?? null;
-    p.mode = i ? 'stack' : 'rest'; p.act = 'sit'; p.since = now; p.back = false;
+    p.mode = i ? 'stack' : (wall ? 'wallcling' : 'rest');
+    p.act = i && barHang ? 'cling' : 'sit';
+    p.at = root.at; p.id = root.id; p.wallDir = wall ? root.wallDir : 0;
+    if (wall) p.face = root.face;
+    p.k = i ? (barHang ? hangScale(p) : p.fullK) : (barK ?? p.fullK);
+    p.since = now; p.back = false;
     p.then = p.meet = p.chaseToy = p.followTarget = p.trip = null;
     p.plan = []; p.goal = undefined; p.rollUntil = p.tilt = p.spinV = p.v = p.vx = 0;
     p.lastSwapAt = now; p.wheelCount = p.wheelResetAt = 0;
@@ -4085,33 +6185,77 @@ function shuffleTower(root) {
       p.keepStackSeat();
       p.until = p.stackStayUntil;
     } else {
-      p.manualStack = false; p.stackStayUntil = 0;
+      p.manualStack = false; p.stackStayUntil = 0; p.swayUntil = now + 4.5;
       p.until = now + rand(8, 14);
     }
   }
   newBase.syncStackPos();
+  scheduleTowerCollapse(newBase);
   for (const p of order) {
-    if (p.stackRider && p.extraOranges > 0) p.popHeadOrange();
+    if (!barHang && p.stackRider && p.extraOranges > 0) p.popHeadOrange();
     p.draw();
     if (p.talk) p.updateTalk();
   }
   ensureStackZ(newBase);
-  if (newBase.riderLoad() > newBase.k * 1.08) {
+  if (!barHang && newBase.riderLoad() > newBase.k * 1.08) {
     spawnFx('sweat', newBase.x + newBase.face * newBase.half, newBase.y - newBase.headH * 0.7);
     newBase.say(L('换我托底？！好重！', 'My turn at the bottom?! Heavy!'));
-  } else root.say(L('杂技换位！', 'Acrobatic swap!'));
+  } else root.say(wall ? L('墙上杂技换位！', 'Wall-acrobat swap!') : barHang ? L('风铃换班挂啦！', 'Wind-chime swap!') : L('杂技换位！', 'Acrobatic swap!'));
 }
 
-function startFormation(crew, toy = null, target = null, manual = false) {
+function startFormation(crew, toy = null, target = null, manual = false, orderMode = 'auto') {
   if (formation || crew.length < 2 || pets.some(p => p.trip?.stackTarget)) return false;
-  crew.sort(bySize);
-  const base = crew[0], here = base.here;
-  const support = target ?? (here && here.at !== 'bar' ? here : base.places.find(q => q.at === 'floor' || q.at === 'dock'));
+  const resolvedMode = toy ? 'sorted' : (orderMode === 'auto'
+    ? (!on('creative') ? 'sorted' : (() => { const u = Math.random(); return u < 0.36 ? 'sorted' : u < 0.74 ? 'random' : 'topheavy'; })())
+    : orderMode);
+  if (resolvedMode === 'topheavy') {
+    crew.sort((a, b) => a.fullK - b.fullK || a.i - b.i);
+  } else if (resolvedMode === 'random') {
+    for (let i = crew.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [crew[i], crew[j]] = [crew[j], crew[i]];
+    }
+    const isDesc = crew.every((p, idx) => idx === 0 || crew[idx - 1].fullK >= p.fullK);
+    const hasVariety = crew.some(p => Math.abs(p.fullK - crew[0].fullK) > 0.03);
+    if (isDesc && hasVariety) [crew[0], crew[crew.length - 1]] = [crew[crew.length - 1], crew[0]];
+  } else {
+    crew.sort(bySize);
+  }
+  const base = crew[0], here = base.here, pinned = pinZone();
+  // 支持在侧壁或顶栏直接就地集结叠罗汉
+  if (!toy && !target && (pinned === 'wall' || (crew.every(p => p.onWall) && base.mode === 'wallcling'))) {
+    const wallHost = crew.find(p => p.mode === 'wallcling') ?? base;
+    const ordered = [wallHost, ...crew.filter(p => p !== wallHost)];
+    const dir = wallHost.mode === 'wallcling' ? wallHost.wallDir : (wallHost.x < space.w / 2 ? -1 : 1);
+    const y = clamp(wallHost.mode === 'wallcling' ? wallHost.y : (barBottom(space) + floorY(space)) * 0.45,
+      barBottom(space) + wallHost.half + 24, floorY(space) - wallHost.half - 24);
+    for (const p of ordered) if ((p.stackHost && !ordered.includes(p.stackHost)) || (p.stackRider && !ordered.includes(p.stackRider))) return false;
+    let keep = 0;
+    if (!wallHost.stackHost && wallHost.mode === 'wallcling') {
+      keep = 1;
+      while (keep < ordered.length && ordered[keep].stackHost === ordered[keep - 1]) keep++;
+    }
+    formation = { crew: ordered, toy: null, manual, x: dir < 0 ? 0 : space.w, y, wallDir: dir, at: 'wall', id: dir < 0 ? 'L' : 'R', deadline: now + 26 };
+    for (const p of ordered.slice(keep)) p.detachHost();
+    for (const p of ordered) {
+      p.then = p.meet = p.chaseToy = p.followTarget = p.lureToy = null;
+      p.trainUntil = p.rollUntil = 0; p.next = 0;
+    }
+    if (wallHost.mode !== 'wallcling') wallHost.hopToWall(dir, y);
+    wallHost.say(L('墙上集合叠罗汉！', 'Wall-stack assemble!'), 1.8);
+    return true;
+  }
+  const wantBar = !toy && !target && (pinned === 'bar' || crew.every(p => p.at === 'bar'));
+  const support = target ?? (wantBar
+    ? (here?.at === 'bar' ? here : base.places.find(q => q.at === 'bar'))
+    : (here && here.at !== 'bar' ? here : base.places.find(q => q.at === 'floor' || q.at === 'dock')));
   if (!support) return false;
-  const x = clamp(toy?.x ?? base.x, support.l, support.r);
+  if (resolvedMode !== 'sorted' && !fitsTowerAt(crew, support.y, support.at)) crew.sort(bySize);
+  const topHeavyBase = crew.some((p, idx) => idx > 0 && p.fullK > crew[0].fullK * 1.05);
+  const x = clamp(toy?.x ?? crew[0].x, support.l, support.r);
   // 已有塔只保留顺序正确且不用移动的前缀，其余从当前位置自然跳下再排队。
   let keep = 0;
-  if (!base.stackHost && here === support && Math.abs(x - base.x) < 6) {
+  if (!crew[0].stackHost && crew[0].here === support && Math.abs(x - crew[0].x) < 6) {
     keep = 1;
     while (keep < crew.length && crew[keep].stackHost === crew[keep - 1]) keep++;
   }
@@ -4130,7 +6274,11 @@ function startFormation(crew, toy = null, target = null, manual = false) {
     } else if (p.mode === 'rest' || p.mode === 'walk') p.play(['sit', 5]);
   }
   if (toy) toy.grab.anchorX = toy.x;
-  base.say(any([L('我当底座！', "I'll be the base!"), L('快叠上来！', 'Climb aboard!')]), 1.8);
+  crew[0].say(support.at === 'bar'
+    ? L('顶栏挂串集合啦！', 'Top-bar hang chain!')
+    : topHeavyBase
+      ? pickLine('form_tiny_base', [L('今天换小个子挑战当底座！', 'Tiny base challenge today!'), L('大块头站上面？我先扎个马步！', 'Big bro on top? Bracing my legs!')])
+      : pickLine('form_base', [L('我当底座！', "I'll be the base!"), L('快叠上来！', 'Climb aboard!'), L('稳如老狗，快上来！', 'Rock solid, hop on!')]), 1.8);
   return true;
 }
 
@@ -4172,9 +6320,26 @@ function approach(p, q, x) {
 function stepFormation() {
   if (!formation) return;
   const { crew, at, id, toy, deadline } = formation, base = crew[0];
-  if (now > deadline || space.full || space.saver || space.idle || (toy && !toy.grab)
-      || crew.some(p => p.removed || p.grab || p.userMoved || (!readyForStack(p) && p.mode !== 'hop'))) {
+  if (now > deadline || space.full || space.saver || space.idle || (toy && !toy.grab) || base.stackHost
+      || crew.some(p => p.removed || p.grab || p.userMoved || (!readyForStack(p) && p.mode !== 'hop' && p.mode !== 'wallclimb'))) {
     formation = null;
+    return;
+  }
+  if (at === 'wall') {
+    const settled = base.mode === 'wallcling';
+    if (!settled) {
+      if (base.mode !== 'hop' && base.mode !== 'wallclimb') base.hopToWall(formation.wallDir, formation.y);
+      return;
+    }
+    const tower = base.tower(), top = tower[tower.length - 1];
+    if (tower.some((p, i) => p !== crew[i]) || tower.length >= crew.length
+        || crew.slice(tower.length).some(p => p.stackHost || p.stackRider)) { formation = null; return; }
+    const next = crew[tower.length];
+    if (next.mode === 'hop' || next.mode === 'wallclimb') return;
+    if (!next.tryStack(top, formation.manual)) {
+      top.say(L('再伸出去就要碰到对面啦', 'Too wide for the wall!'), 1.4);
+      formation = null;
+    }
     return;
   }
   const q = base.places.find(p => p.at === at && p.id === id && inside(p, formation.x, 3));
@@ -4184,12 +6349,13 @@ function stepFormation() {
   const settled = base.stackRider || approach(base, q, x);
   if (settled && base.act !== 'sit' && base.act !== 'eat') base.play(['sit', 6]);
   const tower = base.tower(), top = tower[tower.length - 1];
-  if (tower.some((p, i) => p !== crew[i]) || tower.length >= crew.length) {
+  if (tower.some((p, i) => p !== crew[i]) || tower.length >= crew.length
+      || crew.slice(tower.length).some(p => p.stackHost || p.stackRider)) {
     formation = null;
     return;
   }
   // 等候的同伴同时靠近，避免远处的最后一只独自跑过整片屏幕。
-  for (let i = tower.length; i < crew.length; i++) {
+  if (at !== 'bar') for (let i = tower.length; i < crew.length; i++) {
     const p = crew[i];
     if (p.mode === 'hop') continue;
     const platform = p.places.find(s => s.at === at && s.id === id && inside(s, x, p.half));
@@ -4200,7 +6366,7 @@ function stepFormation() {
     }
   }
   const next = crew[tower.length];
-  if (!settled || next.mode === 'hop' || Math.abs(next.x - x) > 280) return;
+  if (!settled || next.mode === 'hop' || (at !== 'bar' && Math.abs(next.x - x) > 280)) return;
   if (!next.tryStack(top, formation.manual)) {
     top.say(L('再高就顶到啦', 'No more headroom!'), 1.4);
     formation = null;
@@ -4275,8 +6441,10 @@ function consumeOrange(p, toy) {
 function eatOrangeInPlace(p, toy, text) {
   if (!consumeOrange(p, toy)) return false;
   // 中层不能调用 play，它会解除 stackHost。底座若正在巡游则就地停下。
+  const restAct = p.stackHost && isBarHangRoot(p.stackRoot()) ? 'cling' : 'sit';
+  const remStay = Math.max(4.5, (p.until || 0) - now - 2);
   Object.assign(p, { mode: p.stackHost ? 'stack' : 'rest', act: 'eat', since: now, until: now + 2,
-    back: false, plan: [], then: null, goal: undefined, rollUntil: 0 });
+    back: false, plan: [[restAct, remStay]], then: null, goal: undefined, rollUntil: 0 });
   const root = p.stackRoot(), depth = p.stackDepth();
   root.syncStackPos();
   root.tower().forEach((m, i) => {
@@ -4285,15 +6453,18 @@ function eatOrangeInPlace(p, toy, text) {
     m.next = 0;
   });
   spawnFx('love', p.x + p.face * p.half * 0.65, p.y - p.headH * 0.6);
-  p.say(text);
+  spawnFx('juice', p.x + p.face * p.half * 0.55, p.y - p.headH * 0.45);
+  p.say(text, 1.8, 'orange');
   return true;
 }
 
 function eatOrange(p, toy, held = false) {
+  const wasGolden = !!toy.golden;
   if (held) toy.grab = null;
   if (!consumeOrange(p, toy)) return;
   const bare = !p.hasOrange && !p.stackRider;
   if (bare) p.restoreOrange();
+  spawnFx('juice', p.x + p.face * p.half * 0.4, p.y - p.headH * 0.45);
   if (held) {
     const host = p.trip?.stackTarget;
     const tower = host && p.fitsStack(host) ? [p, ...host.stackRoot().tower().reverse()] : p.stackRoot().tower().reverse();
@@ -4304,13 +6475,73 @@ function eatOrange(p, toy, held = false) {
       member.until = Math.max(member.until, now + 3);
     });
     if (p.mode === 'rest' || p.mode === 'walk') p.play(['glad', 1.4], ['idle', 1]);
-    p.say(tower.length > 1 ? L('团队胜利 ♥', 'Team victory ♥') : L('够到啦！', 'Got it!'));
+    p.say(tower.length > 1 ? L('团队胜利 ♥', 'Team victory ♥') : L('够到啦！', 'Got it!'), 1.7, 'happy');
   } else {
-    spawnFx('love', p.x, p.y - p.headH, { combo: 3 });
+    spawnFx('love', p.x, p.y - p.headH, { combo: wasGolden ? 4 : 3 });
     const more = toys.length > 0;
     p.play(['eat', more ? 1.4 : 2.3], ...(more ? [] : [['glad', 1.0], ['idle', 1]]));
-    p.say(bare ? L('橘子回来啦！', 'My orange is back!') : any([L('抓到橘子啦！', 'Got the orange!'), L('真甜～', 'So sweet~')]), 1.6);
+    p.say(wasGolden
+      ? L('黄金旋风甜橘！一口爆汁 ♥', 'Golden curveball orange! So juicy ♥')
+      : bare ? L('橘子回来啦！', 'My orange is back!') : any([L('抓到橘子啦！', 'Got the orange!'), L('真甜～一口爆汁！', 'So sweet & juicy~')]), 1.7, 'orange');
   }
+}
+
+/** 查找双窗/屏边竖直窄缝（供特工撑墙烟囱爬，零常驻开销） */
+function findChimney(x, y, k) {
+  if (!space || !space.windows?.length) return null;
+  const minW = clamp(CELL.bw * k * 0.85, 62, 105), maxW = clamp(CELL.bw * k * 1.85, 118, 165);
+  const bBot = barBottom(space), flY = floorY(space);
+  const leftWalls = [{ x: 0, top: bBot, bot: flY, win: null }];
+  const rightWalls = [{ x: space.w, top: bBot, bot: flY, win: null }];
+  for (const w of space.windows) {
+    leftWalls.push({ x: w.x + w.w, top: w.y, bot: w.y + w.h, win: w });
+    rightWalls.push({ x: w.x, top: w.y, bot: w.y + w.h, win: w });
+  }
+  const winSpots = spots(space, k).filter(q => q.at === 'win');
+  if (!winSpots.length) return null;
+  let best = null, bestSpan = Infinity;
+  for (const L of leftWalls) {
+    if (L.x >= x) continue;
+    for (const R of rightWalls) {
+      if (R.x <= x || (!L.win && !R.win)) continue;
+      const gw = R.x - L.x;
+      if (gw < minW || gw > maxW || gw >= bestSpan) continue;
+      const ovTop = Math.max(L.top, R.top), ovBot = Math.min(L.bot, R.bot);
+      if (ovBot - ovTop < 140 || y < ovTop + 16 || y > ovBot + 16) continue;
+      const cx = (L.x + R.x) * 0.5;
+      // 确认中间无第三扇窗口横挡在窄缝里
+      if (space.windows.some(w => w !== L.win && w !== R.win && w.x < R.x - 4 && w.x + w.w > L.x + 4 && w.y < y && w.y + w.h > ovTop)) continue;
+      const candSpots = winSpots.filter(q => (L.win && q.id === L.win.id) || (R.win && q.id === R.win.id));
+      if (!candSpots.length) continue;
+      candSpots.sort((a, b) => Math.abs(clamp(cx, a.l, a.r) - cx) - Math.abs(clamp(cx, b.l, b.r) - cx));
+      const winSpot = candSpots[0];
+      best = { l: L.x, r: R.x, cx, topY: winSpot.y, winSpot };
+      bestSpan = gw;
+    }
+  }
+  return best;
+}
+
+/** 水豚墨西哥人浪广播操（同平面空闲水豚错峰 Q 弹蹲起 + 音符） */
+function triggerMexicanWave(origin, auto = false) {
+  if (!origin || !on('creative') || !space || space.full || space.saver || space.idle) return false;
+  const line = pets.filter(p => !p.removed && !p.grab && !p.stackHost && !p.stackRider
+    && p.mode === 'rest' && p.act !== 'sleep' && p.act !== 'eat'
+    && p.at === origin.at && p.id === origin.id && Math.abs(p.y - origin.y) < 4
+    && Math.abs(p.x - origin.x) <= 440);
+  if (line.length < (auto ? 3 : 2)) return false;
+  line.sort((a, b) => Math.abs(a.x - origin.x) - Math.abs(b.x - origin.x));
+  for (let i = 0; i < line.length; i++) {
+    const p = line[i];
+    p.waveAt = now + i * 0.08;
+    p.waveStrength = 0.22;
+    p.next = 0;
+    if (p !== origin && !p.then && !inFormation(p)) p.play(['glad', 0.85], ['idle', 1.2]);
+  }
+  const tail = line[line.length - 1];
+  spawnFx('love', tail.x, tail.y - tail.headH, { combo: 4 });
+  if (auto) origin.say(L('一二三～水豚人浪走起 ♪', '1-2-3~ Capy Mexican wave ♪'), 1.8, 'happy');
+  return true;
 }
 
 function catchLure(toy) {
@@ -4318,13 +6549,15 @@ function catchLure(toy) {
   const lureRoot = formation?.toy === toy ? formation.crew[0] : toy.grab.base;
   for (const p of pets) {
     if (p.grab || p.mode === 'gone' || p.mode === 'held' || p.mode === 'warp') continue;
-    // 仅允许主动蹦跳够橘子或逗引搭起罗汉塔的宠物在空中叼走；地面站立宠物留给松手戴橘子皇冠。
+    // 仅允许主动蹦跳够橘子、逗引搭起罗汉塔、或顶栏悬垂吊塔最底端水豚（猴子捞橘子）在空中叼走。
     const leaping = p.mode === 'hop' && (p.lureToy === toy || p.trip?.stackTarget);
     const stackedForLure = lureRoot && p.stackRoot() === lureRoot && (p.mode === 'stack' || p.stackRider);
-    if (!leaping && !stackedForLure) continue;
+    const barHangTip = p.mode === 'stack' && !p.stackRider && isBarHangRoot(p.stackRoot());
+    if (!leaping && !stackedForLure && !barHangTip) continue;
     const h = p.headPos(orangeHead), mouth = mouthDistance(p, toy);
-    if (Math.min(mouth, Math.hypot(toy.x - h.x, toy.y - h.y)) < 34 * p.k + toy.r) {
+    if (Math.min(mouth, Math.hypot(toy.x - h.x, toy.y - h.y)) < (barHangTip ? 44 : 34) * p.k + toy.r) {
       eatOrange(p, toy, true);
+      if (barHangTip) p.say(L('猴子捞月捞到橘子啦 ♥', 'Monkey-chain snatched the orange ♥'), 1.7);
       return;
     }
   }
@@ -4477,7 +6710,9 @@ function planeGust(dir) {
     if (p.removed || p.mode === 'gone' || p.mode === 'held' || p.grab || p.k < 0.02 || p.y < -14) continue;
     if (!speaker || ((speaker.stackHost || !speaker.stackRider) && p.stackRider && !p.stackHost)) speaker = p;
     p.squash(1.08, 0.93); p.next = 0;
-    if (p.blowOrange(windGustDir)) dropped = true;
+    if (p.at !== 'bar' || p.extraOranges > 0) {
+      if (p.blowOrange(windGustDir)) dropped = true;
+    }
   }
   if (dropped) assignOranges(false, null, true);
   if (speaker) {
@@ -4488,7 +6723,7 @@ function planeGust(dir) {
 }
 
 function planeAudience(p) {
-  return p.mode === 'rest' && stackSurface(p.at) && !p.grab && !p.removed && !p.then && !p.lureToy
+  return p.mode === 'rest' && flatSurface(p.at) && !p.grab && !p.removed && !p.then && !p.lureToy
     && !inFormation(p) && p.act !== 'sleep' && p.act !== 'eat' && !p.rollUntil;
 }
 
@@ -4783,8 +7018,26 @@ desk.on('layer', e => {
   }
   for (const p of pets) if (p.name === e.name) {
     if (e.type === 'down' && e.button === 0) capturedLayers.add(e.name);
+    const prevAct = p.act, prevMode = p.mode, prevNext = p.next;
     p.mouseEvent(e);
     if (released && pets.length !== count()) herd();
+    // 性能优化：鼠标日常滑动触发的 near 事件不盲目重置主循环定时器，仅在状态/视线帧变化或需近身避让时才重绘或唤醒
+    if (e.type === 'near' && !p.grab && p.mode === prevMode && p.act === prevAct && p.next === prevNext) {
+      if (p.at === 'bar' && p.mode === 'rest') {
+        const wantTurn = p.barGaze && p.mouse && !p.then && (p.act === 'idle' || p.act === 'sit')
+          && (p.mouse.x - p.x) * p.face < -56 && now - p.lastBarTurn >= 0.35;
+        if (!wantTurn) {
+          if (p.cell() !== p.paint.n) p.draw();
+          return;
+        }
+      } else if (p.mode === 'rest' || p.mode === 'wallcling' || p.mode === 'stack') {
+        const cellChanged = p.cell() !== p.paint.n;
+        const chimeActive = p.stackRoot().chimeAmp > 0.15;
+        if (cellChanged) p.draw();
+        if (!chimeActive && (!on('dodge') || now - p.lastNearWake < 0.045)) return;
+        p.lastNearWake = now;
+      }
+    }
     p.next = 0;
     loop();
     return;
@@ -4824,6 +7077,13 @@ desk.on('act', ({ act: a, text }) => {
     const k = a.slice(2);
     let zone = 'free';
     if (k === 'floor_top' || k === 'dodge') setOpt(k, text === '1' ? '1' : '0');
+    else if (k === 'count') {
+      const n = Math.round(Number(text));
+      if (!(n >= 1 && n <= 5)) return;
+      const grew = n > pets.length;
+      setOpt('count', n);
+      herd(grew);
+    }
     else if (k === 'pin_toggle') {
       if (text === '1') {
         const cur = petZone(picked) ?? petZone(pets[0]);
@@ -4967,7 +7227,8 @@ desk.on('set', (changed = {}) => {
     for (const toy of toys) if (toy.grab) endLure(toy);
     stackPreview(null);
   }
-  herd();
+  const grew = count() > pets.length && space != null;
+  herd(grew);
   const radius = orangeRadius();
   for (const o of toys) if (o.r !== radius) {
     if (o.groundedAt != null) o.y += o.r - radius;
@@ -5021,6 +7282,7 @@ function panel() {
       act: 'q:pin_toggle',
     },
     { tag: 'title', text: L('快捷设置', 'Quick settings') },
+    { tag: 'select', text: L('养几只', 'Capybaras'), options: ['1', '2', '3', '4', '5'], value: String(count()), act: 'q:count' },
     { tag: 'switch', text: L('有窗口时留在底部', 'Stay over apps'), check: on('floor_top'), act: 'q:floor_top' },
     { tag: 'switch', text: L('鼠标停留自动让开', 'Dodge idle cursor'), check: on('dodge'), act: 'q:dodge' },
     { tag: 'select', text: L('物理手感', 'Physics'), options: PHYS_LABELS.map(([, t]) => t), value: physVal, act: 'q:physics' },
@@ -5028,7 +7290,7 @@ function panel() {
     { tag: 'select', text: L('头顶装扮', 'Headwear'), options: HAT_LABELS.map(([, t]) => t), value: hatVal, act: 'q:hat' },
     { tag: 'select', text: L('动画帧率', 'Frame rate'), options: [autoLbl, '60', '30'], value: fpsVal, act: 'q:fps' },
     { tag: 'line' },
-    { tag: 'row', text: L('完整插件设置', 'All settings'), right: L('数量、大小、全部开关', 'Count, size & more'), icon: 'E713', open: space?.hz ? ':settings:capybara' : ':settings' },
+    { tag: 'row', text: L('完整插件设置', 'All settings'), right: L('大小、活跃度、全部开关', 'Size, energy & more'), icon: 'E713', open: space?.hz ? ':settings:capybara' : ':settings' },
   ]);
 }
 
@@ -5079,6 +7341,8 @@ desk.on('space', s => {
     windows: (s.windows ?? []).filter(validRect),
   };
   const first = !space;
+  const hadDock = !!space?.dock;
+  const wasIdle = !!space?.idle;
   const powerChanged = space?.saver !== s.saver || space?.idle !== s.idle || space?.full !== s.full;
   const hzChanged = space?.hz !== s.hz;
   space = s;
@@ -5086,10 +7350,49 @@ desk.on('space', s => {
   spaceBoxes = layoutBoxes(s);
   spotsCache.clear();
   now = time();
+  // 自动隐藏 Dock 突然升起：仅在自由或固定 Dock 模式把底部水豚像蹦床一样弹空翻直上 Dock 顶板（固定底部时绝不误拽上 Dock）
+  const pinnedNow = pinZone();
+  const dockPopped = !first && !powerChanged && !hadDock && !!s.dock && s.dock.pos === 0 && !s.full && !s.saver && !s.idle && playfulPhysics()
+    && (pinnedNow === 'free' || pinnedNow === 'dock');
+  const poppedPets = new Set();
+  if (dockPopped) {
+    for (const p of pets) {
+      if (p.at !== 'floor' || (p.mode !== 'rest' && p.mode !== 'walk') || p.grab || p.stackHost) continue;
+      if (p.x < s.dock.x - p.half || p.x > s.dock.x + s.dock.w + p.half) continue;
+      p.places = spots(s, p.fullK);
+      const dockSpot = p.places.find(q => q.at === 'dock' && inside(q, clamp(p.x, q.l, q.r)));
+      if (!dockSpot) continue;
+      poppedPets.add(p);
+      if (p.stackRider) {
+        p.landTower(p.tower(), dockSpot.y);
+      } else {
+        const toX = p.spotSlot(dockSpot, p.x, 1.04);
+        const from = { x: p.x, y: p.y }, to = { x: toX, y: dockSpot.y };
+        p.trip = { from, to, h: 64, p: dockSpot, k: p.k, t: now, dur: 0.46, backflip: -p.face };
+        Object.assign(p, { mode: 'hop', act: 'hop', since: now, back: false, plan: [], then: null, next: 0 });
+        spawnFx('slam', p.x, p.y, { hard: false });
+        p.say(pickLine('dock_pop', [L('哇！地板弹起来啦！', 'Whoa! Floor popped up!'), L('免费蹦床直达 Dock！', 'Free trampoline up to Dock!')]), 1.6, 'happy');
+      }
+    }
+  }
   for (const p of pets) {
+    if (poppedPets.has(p)) continue;
     const m = p.mode, t = p.trip;
     p.settle();
     if (p.mode !== m || p.trip !== t || first || powerChanged) p.next = 0;
+  }
+  // 暂离归来（idle: true -> false）：睡成一排的水豚陆续伸懒腰抖毛迎客
+  if (wasIdle && !s.idle && !s.full && !s.saver && on('creative')) {
+    let greeted = false;
+    for (const p of pets) {
+      if (p.removed || p.grab || p.stackHost || p.stackRider || p.mode !== 'rest') continue;
+      p.play(['lie', undefined, true], ['shake'], ['glad', 1.2], ['idle', 1]);
+      p.next = 0;
+      if (!greeted) {
+        greeted = true;
+        p.say(pickLine('welcome_back', [L('回来啦！伸个懒腰继续陪你～', 'Welcome back! Big stretch~'), L('睡饱啦，喝口水歇会儿吧', 'Good nap! Grab some water~')]), 2.6, 'happy');
+      }
+    }
   }
   if (first) pets[0]?.say(L('来了', "I'm here"));
   if (first || hzChanged || powerChanged) panel();

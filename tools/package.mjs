@@ -6,7 +6,7 @@ import { crc32 } from 'node:zlib';
 import { createHash } from 'node:crypto';
 
 const ID = 'capybara';
-const FILES = ['plugin.ini', 'main.js', 'capy0.png', 'capy1.png', 'capy2.png', 'orange.png', 'LICENSE.txt'];
+const FILES = ['plugin.ini', 'main.js', 'capy0.png', 'capy1.png', 'capy2.png', 'orange.png', 'glove.png', 'LICENSE.txt'];
 const PICS = ['icon.png', 'preview.jpg', 'preview.png'];
 
 const root = path.resolve(import.meta.dirname, '..'), out = path.join(root, 'dist'), errs = [], bad = (c, m) => { if (c) errs.push(m); };
