@@ -1,4 +1,4 @@
-// 卡皮巴拉 v1.2。带橘子的 capy0/1 各 12×8 格，无橘子的 capy2 单张 16×11，动作编号均为 0–174。
+// 卡皮巴拉 v1.4。带橘子动作图切分为 2048px 内 6×7/4×2 高清子图集（capy0a–e），无橘子动作图切分为 8×9/8×4 子图集（capy2a–c），动作编号均为 0–174。
 // 位置一律指脚底正中间；坐标是逻辑像素，屏幕左上角是 0,0。
 const L = (zh, en) => (String(desk.lang || '').startsWith('zh') ? zh : en);
 const any = v => v[Math.floor(Math.random() * v.length)];
@@ -12,10 +12,25 @@ const safeText = s => String(s).replace(/;/g, '；').replace(/[\r\n\t]+/g, ' ');
 
 // ---------- 动作图：统一按 168×146 逻辑尺寸绘制，脚底在 140，身子连橘子宽 122、高 118 ----------
 const CELL = { w: 168, h: 146, foot: 140, bw: 122, bh: 118 };
+const CAPY_ORANGE_SHEETS = [
+  ['capy0a.png', 6, 7],
+  ['capy0b.png', 6, 7],
+  ['capy0c.png', 6, 7],
+  ['capy0d.png', 6, 7],
+  ['capy0e.png', 4, 2],
+];
+const CAPY_BARE_SHEETS = [
+  ['capy2a.png', 8, 9],
+  ['capy2b.png', 8, 9],
+  ['capy2c.png', 8, 4],
+];
 /** 第 n 格画在 x,y，宽 w 高 h；宽是负数就左右翻过来；可选 deg 为顺时针旋转角度 */
-const frame = (x, y, w, h, n, deg = 0, bare = false) => bare
-  ? `sprite ${n1(x)} ${n1(y)} ${(+w).toFixed(2)} ${(+h).toFixed(2)} 16 11 ${n} capy2.png${deg ? ` ${deg}` : ''}`
-  : `sprite ${n1(x)} ${n1(y)} ${(+w).toFixed(2)} ${(+h).toFixed(2)} 12 8 ${n % 96} capy${Math.floor(n / 96)}.png${deg ? ` ${deg}` : ''}`;
+const frame = (x, y, w, h, n, deg = 0, bare = false) => {
+  const idx = clamp(n | 0, 0, 174);
+  const [file, cols, rows] = bare ? CAPY_BARE_SHEETS[(idx / 72) | 0] : CAPY_ORANGE_SHEETS[(idx / 42) | 0];
+  const cell = bare ? idx % 72 : idx % 42;
+  return `sprite ${n1(x)} ${n1(y)} ${(+w).toFixed(2)} ${(+h).toFixed(2)} ${cols} ${rows} ${cell} ${file}${deg ? ` ${deg}` : ''}`;
+};
 /** 动作：[从第几格起, 几格, 一秒几格, 只放一遍] */
 const ACTS = {
   idle: [0, 24, 9], walk: [24, 16, 0], run: [40, 10, 0], turn: [50, 8, 26, 1], front: [58, 12, 8], sit: [70, 16, 6], sleep: [86, 16, 6],
@@ -1324,7 +1339,7 @@ function drawOrange(o, force = false) {
       const gs = 48;
       draw.push(`sprite ${n1(cx - gs * 0.45)} ${n1(cy - gs * 0.84)} ${gs} ${gs} 2 2 ${gCell} glove.png`);
     }
-    Object.assign(v, { w: s, h: s, hit: true, near: 0, cursor: inGlove ? 'none' : 'arrow', draw });
+    Object.assign(v, { w: s, h: s, hit: true, near: 0, draw });
     o.drawn = true;
     o.rotBin = bin;
     o.inGlove = inGlove;
@@ -1734,7 +1749,7 @@ function toyMouseEvent(o, e) {
     if (g.charged) { o.golden = true; o.rot += g.charged * 0.42; }
     drawOrange(o);
   }
-  if (e.type === 'up' && o.grab) {
+  if (e.type === 'up' && (e.button ?? 0) === 0 && o.grab) {
     const g = o.grab;
     const tv = throwVel(g.path, e.x, e.y, 0.34, 1750);
     o.x = e.x; o.y = e.y; o.grab = null; o.born = now;
@@ -5052,9 +5067,9 @@ class Pet {
   draw() {
     if (pinZone() === 'free' && (this === picked || this === pets[0]) && menuZone !== (petZone(picked) ?? petZone(pets[0]))) refreshMenu();
     if (this.mode === 'gone' || this.k < 0.02 || (!this.onWall && this.y < -14)) {
-      if (this.shown !== 'no') setLayer(this.name, { w: 0, h: 0, near: 0, cursor: 'arrow' });
+      if (this.shown !== 'no') setLayer(this.name, { w: 0, h: 0, near: 0 });
       this.mouse = null; this.hoverStart = 0; this.lastBarTurn = 0;
-      this.shown = 'no'; this.lastNear = 0; this.lastCursor = 'arrow'; return;
+      this.shown = 'no'; this.lastNear = 0; return;
     }
     const wantNear = this.barGaze ? 4000 : 110;
     if (this.lastNear === 4000 && wantNear !== 4000) {
@@ -5071,7 +5086,6 @@ class Pet {
     const n = this.cell(), qDeg = this.angle();
     const preview = this.stackPreview && on('creative') && fxMode() !== 'off';
     const inGlove = (this.mode === 'held' && !!this.grab) || !!this.grab?.rubbing;
-    const wantCursor = inGlove ? 'none' : 'arrow';
     const gs = inGlove ? Math.round(clamp(58 * clamp(this.k * 1.15, 0.72, 1.12), 42, 66)) : 0;
     const gCell = inGlove && (this.grab?.rubbing || (now - (this.grab?.heldSince || this.grab?.start || now) < 0.075)) ? 0 : 1;
     const gRot = inGlove ? ((Math.round(clamp((this.grab?.rubbing ? Math.sin(now * 11) * 10 : this.tilt * 0.45), -14, 14) / 2) * 2 % 360) + 360) % 360 : 0;
@@ -5130,12 +5144,12 @@ class Pet {
       paint.n = n; paint.face = this.face; paint.sw = sw; paint.sh = sh; paint.deg = qDeg;
       paint.bare = bare; paint.count = count; paint.wobble = wobble; paint.preview = preview; paint.hatKind = hatKind; paint.gloveSig = gloveSig;
     }
-    if (look === this.shown && paint.vx === vx && paint.vy === vy && wantNear === this.lastNear && wantCursor === this.lastCursor) return;
+    if (look === this.shown && paint.vx === vx && paint.vy === vy && wantNear === this.lastNear) return;
     paint.vx = vx; paint.vy = vy;
     const x = +vx.toFixed(1), y = +vy.toFixed(1);
-    if (look === this.shown && this.move.x === x && this.move.y === y && wantNear === this.lastNear && wantCursor === this.lastCursor) return;
+    if (look === this.shown && this.move.x === x && this.move.y === y && wantNear === this.lastNear) return;
     this.move.x = x; this.move.y = y;
-    const v = look === this.shown && wantNear === this.lastNear && wantCursor === this.lastCursor ? this.move : { x, y };
+    const v = look === this.shown && wantNear === this.lastNear ? this.move : { x, y };
     if (look !== this.shown) {
       const draw = [frame(ox, oy, sw * this.face, sh, n, qDeg, bare)];
       for (let i = 1; i <= count; i++) {
@@ -5173,12 +5187,11 @@ class Pet {
       if (inGlove) {
         draw.push(`sprite ${n1(gx)} ${n1(gy)} ${gs} ${gs} 2 2 ${gCell} glove.png${gRot ? ` ${gRot}` : ''}`);
       }
-      Object.assign(v, { w: lw, h: lh, draw, near: wantNear, cursor: wantCursor });
+      Object.assign(v, { w: lw, h: lh, draw, near: wantNear });
     } else {
       if (wantNear !== this.lastNear) v.near = wantNear;
-      if (wantCursor !== this.lastCursor) v.cursor = wantCursor;
     }
-    this.shown = look; this.lastNear = wantNear; this.lastCursor = wantCursor;
+    this.shown = look; this.lastNear = wantNear;
     setLayer(this.name, v);
   }
   dismissIdleTalk() {
@@ -5738,7 +5751,7 @@ class Pet {
         }
       }
     }
-    if (e.type === 'up' && this.grab) {
+    if (e.type === 'up' && (e.button ?? 0) === 0 && this.grab) {
       if (this.mode !== 'held') this.rub();
       // 最后一次 move 可能被宿主节流，松手仍沿用起拖插值。
       this.grab.curX = e.x; this.grab.curY = e.y;
@@ -7072,6 +7085,10 @@ desk.on('act', ({ act: a, text }) => {
   if (a === 'hat_cycle') {
     a = 'q:hat';
     text = HAT_MODES[(HAT_MODES.indexOf(hatMode()) + 1) % HAT_MODES.length];
+  } else if (a.startsWith('hat:')) {
+    const hatKey = a.slice(4);
+    a = 'q:hat';
+    text = hatKey;
   }
   if (a.startsWith('q:')) {
     const k = a.slice(2);
@@ -7283,7 +7300,7 @@ function panel() {
     },
     { tag: 'title', text: L('快捷设置', 'Quick settings') },
     { tag: 'select', text: L('养几只', 'Capybaras'), options: ['1', '2', '3', '4', '5'], value: String(count()), act: 'q:count' },
-    { tag: 'switch', text: L('有窗口时留在底部', 'Stay over apps'), check: on('floor_top'), act: 'q:floor_top' },
+    ...(pinned === 'free' ? [{ tag: 'switch', text: L('有窗口时留在底部', 'Stay over apps'), check: on('floor_top'), act: 'q:floor_top' }] : []),
     { tag: 'switch', text: L('鼠标停留自动让开', 'Dodge idle cursor'), check: on('dodge'), act: 'q:dodge' },
     { tag: 'select', text: L('物理手感', 'Physics'), options: PHYS_LABELS.map(([, t]) => t), value: physVal, act: 'q:physics' },
     { tag: 'select', text: L('特效风格', 'Effects'), options: FX_LABELS.map(([, t]) => t), value: fxVal, act: 'q:fx' },
@@ -7299,6 +7316,9 @@ function refreshMenu() {
   const pinned = pinZone();
   const curZone = petZone(picked) ?? petZone(pets[0]);
   menuZone = curZone;
+  const zoneKeys = Object.keys(NAMES);
+  const zoneIdx = zoneKeys.indexOf(pinned !== 'free' ? pinned : curZone);
+  const nextZone = zoneKeys[(zoneIdx + 1) % zoneKeys.length];
   desk.menu([
     { text: L('扔一颗橘子', 'Toss an orange'), act: 'throw' },
     ...(paperPlaneOnline ? [{ text: L('呼叫纸飞机空投', 'Request a paper plane airdrop'), act: 'call_plane' }] : []),
@@ -7313,10 +7333,24 @@ function refreshMenu() {
         : L(`取消固定（当前：${NAMES[pinned]}）`, `Unpin (${NAMES[pinned]})`),
       act: 'pin_here',
     },
-    ...Object.entries(NAMES).map(([k, t]) => ({
-      text: pinned === k ? L(`✓ ${t}（已固定）`, `✓ ${t} (Pinned)`) : L(t === 'Dock' ? '去 Dock' : `去${t}`, `Go: ${t}`),
-      act: `go:${k}`,
-    })),
+    {
+      text: L('叫它们去', 'Send them to'),
+      act: `go:${nextZone}`,
+      items: Object.entries(NAMES).map(([k, t]) => ({
+        text: t,
+        check: pinned === k,
+        act: `go:${k}`,
+      })),
+    },
+    {
+      text: L('头顶装扮', 'Headwear'),
+      act: 'hat_cycle',
+      items: HAT_LABELS.map(([k, t]) => ({
+        text: t,
+        check: hatMode() === k,
+        act: `hat:${k}`,
+      })),
+    },
   ]);
 }
 
