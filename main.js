@@ -1,5 +1,5 @@
-// 卡皮巴拉 v1.4。带橘子动作图切分为 2048px 内 6×7/4×2 高清子图集（capy0a–e），无橘子动作图切分为 8×9/8×4 子图集（capy2a–c），动作编号均为 0–174。
-// 位置一律指脚底正中间；坐标是逻辑像素，屏幕左上角是 0,0。
+// 卡皮巴拉 v1.5（API 12）。带橘子动作图切分为 2048px 内 6×7/4×2 高清子图集（capy0a–e），无橘子动作图切分为 8×9/8×4 子图集（capy2a–c），动作编号均为 0–174。
+// 位置一律指脚底正中间；坐标是所在屏幕的逻辑像素，左上角是 0,0。
 const L = (zh, en) => (String(desk.lang || '').startsWith('zh') ? zh : en);
 const any = v => v[Math.floor(Math.random() * v.length)];
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -315,15 +315,19 @@ const baseSize = i => (clamp(Number(opt('size', 112)) || 112, 40, 220) / CELL.w)
 const liveLayers = new Set();
 const capturedLayers = new Set();
 const layerZ = new Map();
+const layerScr = new Map();
 let zSerial = 0;
-function setLayer(name, v) {
+let onsenPool = null, onsenGrab = null;
+function setLayer(name, v, scr) {
   if (v == null) {
     // SetCapture 依赖原窗口。保护也覆盖设置回显、全屏与省电切换的清理路径。
     if (capturedLayers.has(name)) return;
+    if (onsenGrab && (name === onsenPool?.frontSlot || name === onsenPool?.backSlot)) return;
     for (const p of pets) if (p.name === name && (p.grab || p.mode === 'held')) return;
     for (const t of toys) if (t.slot === name && t.grab) return;
     if (!liveLayers.delete(name)) return;
     layerZ.delete(name);
+    layerScr.delete(name);
     desk.layer(name, null);
     return;
   }
@@ -332,7 +336,129 @@ function setLayer(name, v) {
     liveLayers.add(name);
     layerZ.set(name, ++zSerial);
   }
+  if (scr !== undefined) {
+    const targetScr = normScr(scr);
+    const prevScr = layerScr.get(name);
+    if (prevScr !== targetScr) {
+      layerScr.set(name, targetScr);
+      const out = { ...v, screen: targetScr || null };
+      desk.layer(name, out);
+      return;
+    }
+  }
   desk.layer(name, v);
+}
+
+// ---------- 软萌合成音效系统（sound 权限 + 独立 sfx 开关 + 节流与并发保护） ----------
+const SFX_FILES = {
+  boop: 'sfx_boop.wav',
+  pop: 'sfx_pop.wav',
+  chirp: 'sfx_chirp.wav',
+  splash: 'sfx_splash.wav',
+  chime: 'sfx_chime.wav',
+};
+let lastSfxAt = 0;
+const sfxKindAt = new Map();
+let sfxActive = 0;
+function playSfx(kind, vol = 0.26) {
+  if (!on('sfx') || !space || space.full || space.saver || space.idle || !layerVisible) return;
+  if (typeof desk.sound?.play !== 'function') return;
+  const file = SFX_FILES[kind];
+  if (!file) return;
+  const t = time();
+  if (t - lastSfxAt < 0.14 || t - (sfxKindAt.get(kind) || 0) < 0.28 || sfxActive >= 3) return;
+  lastSfxAt = t;
+  sfxKindAt.set(kind, t);
+  sfxActive++;
+  const release = () => { sfxActive = Math.max(0, sfxActive - 1); };
+  try {
+    const p = desk.sound.play(file, { volume: clamp(vol, 0.05, 0.7) });
+    if (p && typeof p.then === 'function') {
+      p.then(() => { setTimeout(release, 420); }, release);
+    } else release();
+  } catch {
+    release();
+  }
+}
+
+// ---------- 多显示器路由上下文（API 8 space.screens；单屏零额外开销） ----------
+let homeScreenId = '';
+let screensById = new Map();
+let screenList = [];
+const normScr = id => {
+  if (!id || id === homeScreenId) return '';
+  return screensById.has(id) ? id : '';
+};
+const sameScr = (a, b) => normScr(a?.scr) === normScr(b?.scr);
+const screenOf = id => {
+  const k = normScr(id);
+  return (k && screensById.get(k)) || space;
+};
+function withScreen(scr, fn) {
+  const target = screenOf(scr);
+  if (!target || target === space) return fn();
+  const prevSpace = space, prevBoxes = spaceBoxes;
+  space = target;
+  spaceBoxes = target._boxes ?? (target._boxes = layoutBoxes(target));
+  try { return fn(); } finally { space = prevSpace; spaceBoxes = prevBoxes; }
+}
+function findNeighborScreen(fromScr, edge, lx, ly) {
+  if (screenList.length <= 1 || !on('multiscreen')) return null;
+  const cur = screenOf(fromScr);
+  if (!cur || !Number.isFinite(cur.left) || !Number.isFinite(cur.top)) return null;
+  const s0 = Number(cur.scale) || 1;
+  const px = cur.left + lx * s0;
+  const py = cur.top + ly * s0;
+  const curRight = cur.left + cur.w * s0;
+  const curBot = cur.top + cur.h * s0;
+  let probeX = px, probeY = py;
+  if (edge === 'left') probeX = cur.left - 12;
+  else if (edge === 'right') probeX = curRight + 12;
+  else if (edge === 'top') probeY = cur.top - 12;
+  else if (edge === 'bottom') probeY = curBot + 12;
+  for (const nb of screenList) {
+    if (nb === cur || nb.full || !Number.isFinite(nb.left) || !Number.isFinite(nb.top)) continue;
+    const ns = Number(nb.scale) || 1;
+    const nbR = nb.left + nb.w * ns, nbB = nb.top + nb.h * ns;
+    if (probeX >= nb.left && probeX < nbR && probeY >= nb.top && probeY < nbB) {
+      const nx = clamp((px - nb.left) / ns, 24, Math.max(24, nb.w - 24));
+      const ny = clamp((py - nb.top) / ns, 24, Math.max(24, nb.h - 24));
+      return { scr: normScr(nb.id), space: nb, x: nx, y: ny };
+    }
+  }
+  return null;
+}
+
+// ---------- Dock 图标物理拨动（API 8 desk.dock.poke） ----------
+const canPoke = typeof desk.dock?.poke === 'function';
+const dockPokeAt = new Map();
+function pokeDockItem(scr, item, dx = 0, dy = 8) {
+  if (!canPoke || !item || !Number.isFinite(item.id) || !playfulPhysics()) return false;
+  const t = time();
+  const key = `${scr || ''}:${item.id}`;
+  if (t - (dockPokeAt.get(key) || 0) < 0.28) return false;
+  dockPokeAt.set(key, t);
+  if (dockPokeAt.size > 64) {
+    for (const [k, v] of dockPokeAt) if (t - v > 5) dockPokeAt.delete(k);
+  }
+  try {
+    const opts = { x: clamp(Math.round(dx), -22, 22), y: clamp(Math.round(dy), -18, 18) };
+    if (scr) opts.screen = scr;
+    desk.dock.poke(item.id, opts);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function pokeDockAt(scr, x, dx = 0, dy = 8) {
+  const sc = screenOf(scr);
+  const items = sc?.dock?.items;
+  if (!items?.length || sc.dock.pos !== 0) return false;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (x >= it.x - 4 && x <= it.x + it.w + 4) return pokeDockItem(normScr(scr), it, dx, dy);
+  }
+  return false;
 }
 
 // 仅在松手附着或起跳落座之后调用。更新坐标不会改变宿主的窗口顺序。
@@ -352,6 +478,51 @@ function ensureStackZ(base) {
   }
 }
 
+// 精确维护四层 Z 序：onsen_back < 泡汤水豚 < onsen_front(hit:true) < say*
+function ensureOnsenZ() {
+  const backB = fxBursts.find(x => x.kind === 'onsen_back');
+  const frontB = fxBursts.find(x => x.kind === 'onsen_front');
+  if (!backB && !frontB) return;
+  const bzBack = backB ? (layerZ.get(backB.slot) ?? 0) : 0;
+  if (backB && frontB && !onsenGrab && !capturedLayers.has(frontB.slot)
+      && (layerZ.get(frontB.slot) ?? 0) <= bzBack) {
+    setLayer(frontB.slot, null);
+    frontB.drawn = false;
+    fxNextDraw = 0;
+    stepFx();
+  }
+  const soaking = pets.filter(p => p.inOnsen && p.mode !== 'held' && (!backB || sameScr(p, backB)));
+  if (!soaking.length) return;
+  // 1. 保证所有泡汤水豚在 onsen_back 之上
+  if (backB) {
+    for (const p of soaking) {
+      if (!p.grab && !capturedLayers.has(p.name) && (layerZ.get(p.name) ?? 0) <= bzBack) {
+        setLayer(p.name, null);
+        p.shown = '';
+        p.draw();
+      }
+    }
+  }
+  // 2. 保证 onsen_front 在所有泡汤水豚之上（拖拽木桶或前层捕获中时不销毁捕获窗口）
+  if (frontB && !onsenGrab && !capturedLayers.has(frontB.slot)) {
+    const maxPetZ = Math.max(...soaking.map(p => layerZ.get(p.name) ?? 0));
+    if ((layerZ.get(frontB.slot) ?? 0) <= maxPetZ) {
+      setLayer(frontB.slot, null);
+      frontB.drawn = false;
+      fxNextDraw = 0;
+      stepFx();
+    }
+    const newFrontZ = layerZ.get(frontB.slot) ?? 0;
+    // 3. 保证同屏活动气泡在 onsen_front 之上
+    for (const p of pets) {
+      if (p.talk && p.talk.until > now && sameScr(p, frontB) && (layerZ.get(`say${p.i}`) ?? 0) <= newFrontZ) {
+        setLayer(`say${p.i}`, null);
+        p.drawTalk(true);
+      }
+    }
+  }
+}
+
 // ---------- 布局与可站立区域 ----------
 function cut(l, r, holes) {
   let v = [[l, r]];
@@ -365,12 +536,82 @@ const barBottom = s => (s?.bar && !s.bar.low ? s.bar.y + s.bar.h : 0);
 let spaceSeq = 0, spaceBoxes = null;
 const spotsCache = new Map();
 const noSpots = Object.freeze([]);
+// 还原被主程序记为 Hit::Gap 的同分区原生任务栏监控插槽（如 Argus），保留灵动岛两侧的真实空白巡游区
+function inferBarSlotBoxes(bar, islandBox) {
+  const raw = (bar?.items ?? [])
+    .filter(i => Number.isFinite(i?.x) && Number.isFinite(i?.w) && i.w > 0)
+    .map(i => [i.x, i.x + i.w])
+    .sort((a, b) => a[0] - b[0]);
+  if (!raw.length) return [];
+  const merged = [];
+  for (const [l, r] of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && l <= prev[1] + 12) prev[1] = Math.max(prev[1], r);
+    else merged.push([l, r]);
+  }
+  const boxes = merged.map(([l, r]) => box({ x: bar.x + l - 6, w: r - l + 12, y: bar.y, h: bar.h }));
+  if (merged.length < 2) return boxes;
+  const addSpan = (segs) => {
+    if (segs.length < 2) return;
+    for (let i = 1; i < segs.length; i++) {
+      const gapL = segs[i - 1][1], gapR = segs[i][0];
+      const gapW = gapR - gapL;
+      if (gapW > 0 && gapW <= 1220) {
+        boxes.push(box({ x: bar.x + gapL - 6, w: gapW + 12, y: bar.y, h: bar.h }));
+      }
+    }
+  };
+  const islandOnBar = islandBox && islandBox.b > bar.y && islandBox.t < bar.y + bar.h + 12;
+  if (islandOnBar) {
+    const isleL = islandBox.l - bar.x, isleR = islandBox.r - bar.x;
+    addSpan(merged.filter(([, r]) => r <= isleL + 8));
+    addSpan(merged.filter(([l]) => l >= isleR - 8));
+    return boxes;
+  }
+  // 无灵动岛时按左/中/右三区归类（支持 API 8 bar.parts 精准识别右侧模块簇）
+  const parts = Array.isArray(bar.parts) ? bar.parts : [];
+  const RIGHT_KINDS = new Set(['tray', 'more', 'ime', 'desktop', 'control', 'clock', 'bell']);
+  const segHasKind = ([l, r], kindSet) => parts.some(p => {
+    if (!kindSet.has(p.kind)) return false;
+    const px = p.x - bar.x;
+    return px + p.w > l - 2 && px < r + 2;
+  });
+  const segHasOnly = ([l, r], kindSet) => {
+    const hit = parts.filter(p => {
+      const px = p.x - bar.x;
+      return px + p.w > l - 2 && px < r + 2;
+    });
+    return hit.length > 0 && hit.every(p => kindSet.has(p.kind));
+  };
+  const L = [], C = [], R = [];
+  const mid = bar.w * 0.5;
+  for (const seg of merged) {
+    const [l, r] = seg, sc = (l + r) * 0.5;
+    const isLeft = l <= 28 || (r < mid - 12 && !segHasKind(seg, RIGHT_KINDS) && !(Math.abs(sc - mid) <= 22 && l > 28 && r < bar.w - 28));
+    const isCenter = !isLeft && l > 28 && r < bar.w - 28 && Math.abs(sc - mid) <= 22;
+    const isRight = !isLeft && !isCenter && (r >= bar.w - 28 || sc > mid + 10 || segHasKind(seg, RIGHT_KINDS));
+    if (isLeft && !segHasOnly(seg, RIGHT_KINDS)) L.push(seg);
+    else if (isCenter) C.push(seg);
+    else if (isRight) R.push(seg);
+  }
+  addSpan(L);
+  addSpan(C);
+  addSpan(R);
+  return boxes;
+}
 function layoutBoxes(s) {
+  let dockBox = s.dock && box(s.dock);
+  if (s.dock?.pos === 0 && validRect(s.dock.plate)) {
+    const pl = s.dock.plate;
+    const inset = Math.min(10, (Number(pl.radius) || 0) * 0.35);
+    dockBox = box({ x: pl.x + inset, y: pl.y, w: Math.max(24, pl.w - inset * 2), h: pl.h });
+  }
+  const islandBox = s.island && box(s.island);
   return {
     winsBoxes: (s.windows ?? []).map(box),
-    dockBox: s.dock && box(s.dock),
-    islandBox: s.island && box(s.island),
-    barItemBoxes: (s.bar?.items ?? []).map(i => box({ x: s.bar.x + i.x - 6, w: i.w + 12, y: s.bar.y, h: s.bar.h })),
+    dockBox,
+    islandBox,
+    barItemBoxes: s.bar ? inferBarSlotBoxes(s.bar, islandBox) : [],
   };
 }
 
@@ -378,7 +619,7 @@ function layoutBoxes(s) {
 function spots(s, k, manual = false) {
   if (!s || s.full) return noSpots;
   const pinned = pinZone(), floorTop = on('floor_top'), onBar = on('onbar'), onWin = on('onwin');
-  const key = `${spaceSeq}|${Math.round(k * 10000)}|${manual ? 1 : 0}|${pinned}|${floorTop ? 1 : 0}|${onBar ? 1 : 0}|${onWin ? 1 : 0}`;
+  const key = `${spaceSeq}|${s.id || ''}|${Math.round(k * 10000)}|${manual ? 1 : 0}|${pinned}|${floorTop ? 1 : 0}|${onBar ? 1 : 0}|${onWin ? 1 : 0}`;
   const cached = s === space && spotsCache.get(key);
   if (cached) return cached;
   const { winsBoxes: wins, dockBox: dock, islandBox, barItemBoxes } = s === space ? spaceBoxes : layoutBoxes(s);
@@ -435,6 +676,8 @@ const inside = (p, x, slack = 2) => x >= p.l - slack && x <= p.r + slack;
 
 // ---------- 局部矢量特效系统（最多 3 块小包围盒图层，60 FPS 限频，用完即毁） ----------
 const FX_SLOTS = ['fx0', 'fx1', 'fx2'];
+const isOnsenKind = k => k === 'onsen_back' || k === 'onsen_front';
+const quant4 = v => Math.max(4, Math.round(v / 4) * 4);
 const fxBursts = [];
 let fxNextDraw = 0;
 
@@ -612,13 +855,33 @@ function drawCandyFx(draw, b, t) {
 }
 
 function spawnFx(kind, cx, cy, extra = {}) {
+  const isOnsen = isOnsenKind(kind);
   const style = fxMode();
-  if (style === 'off' || !space || space.full || space.saver || space.idle) return;
+  if (isOnsen ? (!space || space.full) : (style === 'off' || !space || space.full || space.saver || space.idle)) return;
   // 塔散开时多人同时翻滚，给撞击、星环等一次性反馈留出槽位。
   if (kind === 'wind' && fxBursts.some(b => b.kind === 'wind' && now - b.start < 0.09)) return;
   let w = 180, h = 120, dur = 0.48, anchorY = 0.5, items = [];
   const impact = kind === 'break' || kind === 'slam' || kind === 'wall' || kind === 'hit';
-  if (style === 'pixel' || (style === 'pastel' && impact)) {
+  if (kind === 'onsen_back') {
+    const pw = quant4(extra.poolW || extra.w || 208);
+    const ph = pw / 4;
+    const steamPad = 24;
+    w = pw;
+    h = ph + steamPad;
+    dur = extra.dur || 180;
+    const baseOff = extra.baseOff ?? ph * (8 / 128);
+    anchorY = (h - baseOff) / h;
+    items = { poolW: pw, poolH: ph, steamPad, cell: extra.cell ?? 0, baseOff, waterH: extra.waterH ?? ph * (60 / 128), backRimH: extra.backRimH ?? ph * (104 / 128) };
+  } else if (kind === 'onsen_front') {
+    const pw = quant4(extra.poolW || extra.w || 208);
+    const ph = pw / 4;
+    w = pw;
+    h = ph;
+    dur = extra.dur || 180;
+    const baseOff = extra.baseOff ?? ph * (8 / 128);
+    anchorY = (h - baseOff) / h;
+    items = { poolW: pw, poolH: ph, cell: extra.cell ?? 1, baseOff, waterH: extra.waterH ?? ph * (60 / 128), rimMidH: extra.rimMidH ?? ph * (39 / 128), citrusCount: extra.citrusCount ?? 2 };
+  } else if (style === 'pixel' || (style === 'pastel' && impact)) {
     const broken = kind === 'break', slam = kind === 'slam', wall = kind === 'wall';
     const palette = style === 'pixel' ? ARCADE : CANDY;
     w = broken ? 284 : impact ? 216 : 150;
@@ -851,32 +1114,62 @@ function spawnFx(kind, cx, cy, extra = {}) {
       };
     });
     items = { drops, ring: style !== 'minimal' };
+  } else if (kind === 'bolt') {
+    w = 104; h = 96; dur = 0.78; anchorY = 0.7;
+    items = { bolts: [-20, 0, 20] };
   }
-  const ox = clamp(style === 'pixel' ? snapPixel(cx - w / 2) : cx - w / 2, 0, Math.max(0, space.w - w));
-  const oy = clamp(style === 'pixel' ? snapPixel(cy - h * anchorY) : cy - h * anchorY, 0, Math.max(0, space.h - h));
-  let slot = FX_SLOTS.find(s => !fxBursts.some(b => b.slot === s));
+  const scr = normScr(extra.scr ?? space?.id);
+  const sc = screenOf(scr);
+  const ox = clamp((!isOnsen && style === 'pixel') ? snapPixel(cx - w / 2) : cx - w / 2, 0, Math.max(0, sc.w - w));
+  const oy = clamp((!isOnsen && style === 'pixel') ? snapPixel(cy - h * anchorY) : cy - h * anchorY, 0, Math.max(0, sc.h - h));
+  let slot = (isOnsen ? FX_SLOTS.find(s => !fxBursts.some(b => b.slot === s) && !capturedLayers.has(s)) : null)
+    || FX_SLOTS.find(s => !fxBursts.some(b => b.slot === s));
   if (!slot) {
-    const transient = name => name === 'wind' || name === 'dust' || name === 'spark' || name === 'splash' || name === 'steam' || name === 'bubble_pop' || name === 'juice';
-    const replace = fxBursts.findIndex(b => now - b.start >= b.dur || transient(b.kind));
-    if (replace < 0 && transient(kind)) return;
-    slot = fxBursts.splice(Math.max(0, replace), 1)[0].slot;
+    const transient = name => name === 'wind' || name === 'dust' || name === 'spark' || name === 'splash' || name === 'steam' || name === 'bubble_pop' || name === 'juice' || name === 'bolt';
+    const replace = isOnsen
+      ? fxBursts.findIndex(b => !isOnsenKind(b.kind))
+      : fxBursts.findIndex(b => !isOnsenKind(b.kind) && (now - b.start >= b.dur || transient(b.kind)));
+    if (replace < 0) return;
+    slot = fxBursts.splice(replace, 1)[0].slot;
   }
-  fxBursts.push({ slot, kind, style, x: ox, y: oy, w, h, lx: cx - ox, ly: cy - oy, start: now, dur, items });
+  fxBursts.push({ slot, scr, kind, style: isOnsen ? 'rich' : style, x: ox, y: oy, w, h, lx: cx - ox, ly: cy - oy, start: now, dur, items, drawn: false });
 }
 
-function clearAllFx() {
+function clearAllFx(keepOnsen = false) {
   fxNextDraw = 0;
-  fxBursts.length = 0;
-  for (const s of FX_SLOTS) setLayer(s, null);
+  if (!keepOnsen) {
+    fxBursts.length = 0;
+    for (const s of FX_SLOTS) setLayer(s, null);
+    return;
+  }
+  for (let i = fxBursts.length - 1; i >= 0; i--) {
+    if (!isOnsenKind(fxBursts[i].kind)) {
+      const s = fxBursts[i].slot;
+      fxBursts.splice(i, 1);
+      if (!fxBursts.some(b => b.slot === s)) setLayer(s, null);
+    }
+  }
+  for (const s of FX_SLOTS) {
+    if (!fxBursts.some(b => b.slot === s)) setLayer(s, null);
+  }
 }
 
 function stepFx() {
   if (!fxBursts.length) { fxNextDraw = 0; return 1000; }
+  const lowPower = !space || space.full || space.saver || space.idle;
+  if (lowPower && fxBursts.every(b => isOnsenKind(b.kind) && b.drawn && liveLayers.has(b.slot))) {
+    return 1000;
+  }
   if (now < fxNextDraw) return Math.max(8, (fxNextDraw - now) * 1000);
   fxNextDraw = now + 0.016; // 特效绘制上限锁定 60 FPS，不随 200Hz 重复重绘矢量画布
   for (let i = fxBursts.length - 1; i >= 0; i--) {
-    const b = fxBursts[i], el = now - b.start, t = el / b.dur;
-    if (t >= 1) { setLayer(b.slot, null); fxBursts.splice(i, 1); continue; }
+    const b = fxBursts[i], el = now - b.start, isOnsen = isOnsenKind(b.kind);
+    if (isOnsen ? (!onsenActive || !onsenPool) : (el / b.dur >= 1)) {
+      setLayer(b.slot, null);
+      fxBursts.splice(i, 1);
+      continue;
+    }
+    const t = isOnsen ? 0 : el / b.dur;
     const draw = [], fade = 1 - t, { lx, ly, items } = b;
     if (b.style === 'pixel') drawPixelFx(draw, b, t);
     else if (b.style === 'pastel' && items.bits) drawCandyFx(draw, b, t);
@@ -1175,6 +1468,94 @@ function stepFx() {
         if (b.style === 'comic') draw.push(`poly ${n1(lw + 1.4)} #141418 ${pts.join(' ')}`);
         draw.push(`poly ${n1(lw)} ${col} ${pts.join(' ')}`);
       }
+    } else if (b.kind === 'onsen_back') {
+      // 3D 桧木柚子温泉后景层（onsen.png 1×4 精灵表 cell 0/2：桶后壁 + 发光乳白浅碧暖泉 + 水豚背后轻蒸汽）
+      const pw = items.poolW, ph = items.poolH, padTop = items.steamPad || 24;
+      const waterY = padTop + ph - items.baseOff - items.waterH;
+      draw.push(`sprite 0 ${n1(padTop)} ${n1(pw)} ${n1(ph)} 1 4 ${items.cell} onsen.png`);
+      // 水面柔和呼吸微澜线
+      const wavePts = [];
+      const inset = pw * 0.14;
+      for (let s = 0; s <= 10; s++) {
+        const px = inset + (s / 10) * (pw - inset * 2);
+        const py = waterY - 4 + Math.sin(el * 2.1 + s * 0.9) * 0.85;
+        wavePts.push(`${n1(px)} ${n1(py)}`);
+      }
+      draw.push(`poly 1.2 #FFFFFF68 ${wavePts.join(' ')}`);
+      // 水豚背后缓缓升起的 2–3 缕暖白蒸汽
+      const wispCount = pw >= 230 ? 3 : 2;
+      for (let wi = 0; wi < wispCount; wi++) {
+        const phase = (el * 0.36 + wi * 0.37) % 1;
+        const baseX = pw * (wispCount === 3 ? (0.24 + wi * 0.26) : (0.31 + wi * 0.38));
+        const wh = 16 + (wi % 2) * 8;
+        const pts = [];
+        for (let j = 0; j <= 4; j++) {
+          const jt = j / 4;
+          const sx = baseX + Math.sin(el * 1.6 + wi * 2.1 + jt * 3.1) * 3.2;
+          const sy = padTop + 10 - phase * 12 - jt * wh;
+          pts.push(`${n1(sx)} ${n1(Math.max(2, sy))}`);
+        }
+        draw.push(`poly 2.2 #FFFFFF38 ${pts.join(' ')}`);
+      }
+    } else if (b.kind === 'onsen_front') {
+      // 3D 桧木柚子温泉前景层（onsen.png 1×4 cell 1/3：半透明水下浸润层 + 3D 桶腹 + 双竹铜箍 + 水波纹 + 水面柚子 + 拖拽白手套）
+      const pw = items.poolW, ph = items.poolH;
+      const inGlove = !!onsenGrab?.dragged && Number.isFinite(onsenGrab.curX) && Number.isFinite(onsenGrab.curY);
+      const gs = 50;
+      let bx = 0, by = 0, drawX = b.x, drawY = b.y, drawW = b.w, drawH = b.h, gx = 0, gy = 0;
+      if (inGlove) {
+        const px = onsenGrab.curX, py = onsenGrab.curY;
+        const gL = px - gs * 0.45 - 2, gT = py - gs * 0.84 - 2;
+        const gR = px + gs * 0.55 + 2, gB = py + gs * 0.16 + 2;
+        drawX = Math.min(b.x, gL);
+        drawY = Math.min(b.y, gT);
+        drawW = Math.ceil(Math.max(b.x + b.w, gR) - drawX);
+        drawH = Math.ceil(Math.max(b.y + b.h, gB) - drawY);
+        bx = b.x - drawX;
+        by = b.y - drawY;
+        gx = px - drawX - gs * 0.45;
+        gy = py - drawY - gs * 0.84;
+      }
+      // 1. 半透明水下浸润层 + 3D 桧木前桶壁 + 双道竹铜箍 + 贴地底影
+      draw.push(`sprite ${n1(bx)} ${n1(by)} ${n1(pw)} ${n1(ph)} 1 4 ${items.cell} onsen.png`);
+      const waterLocalY = by + ph - items.baseOff - items.waterH;
+      // 2. 每只泡汤水豚胸口呼吸水波纹（在前壁之上、水面处）
+      const bathers = pets.filter(p => p.inOnsen && !p.removed && !p.grab && sameScr(p, b));
+      for (let bi = 0; bi < bathers.length; bi++) {
+        const p = bathers[bi];
+        const px = bx + (p.x - b.x);
+        const rw = clamp(p.half * 0.72, 16, 30);
+        const breath = Math.sin(el * 2.4 + p.i * 1.4) * 0.7;
+        const wy = waterLocalY + 0.6 + breath;
+        draw.push(`poly 1.5 #FFFFFFB8 ${arcPts(px, wy, rw, 2.8, 0.22, Math.PI - 0.22, 10)}`);
+        draw.push(`poly 1.1 #C8F6FF78 ${arcPts(px, wy + 2.0, rw * 1.18, 3.6, 0.34, Math.PI - 0.34, 10)}`);
+      }
+      // 3. 水面漂浮小柚子（orange.png 必须在前桶壁之后绘制，完整浮在左右桶肩水面！）
+      const cCount = items.citrusCount || 2;
+      const citrusXs = cCount >= 2 ? [pw * 0.16, pw * 0.84] : [pw * 0.84];
+      for (let ci = 0; ci < citrusXs.length; ci++) {
+        const cs = ci === 0 ? clamp(pw * 0.072, 12.5, 16) : clamp(pw * 0.065, 11.5, 14.5);
+        const bob = Math.sin(el * 1.85 + ci * 2.2) * 1.05;
+        const cx = bx + citrusXs[ci], cy = waterLocalY - 0.8 + bob;
+        draw.push(`sprite ${n1(cx - cs * 0.5)} ${n1(cy - cs * 0.45)} ${n1(cs)} ${n1(cs)} 1 1 0 orange.png`);
+        draw.push(`line ${n1(cx - cs * 0.58)} ${n1(cy + cs * 0.27)} ${n1(cx + cs * 0.58)} ${n1(cy + cs * 0.27)} 1.2 #FFFFFFB8`);
+      }
+      // 4. 整桶拖拽白手套抓握帧
+      if (inGlove) {
+        draw.push(`sprite ${n1(gx)} ${n1(gy)} ${gs} ${gs} 2 2 1 glove.png`);
+      }
+      setLayer(b.slot, { x: drawX, y: drawY, w: drawW, h: drawH, hit: true, draw }, b.scr);
+      b.drawn = liveLayers.has(b.slot);
+      continue;
+    } else if (b.kind === 'bolt') {
+      const fadeB = 1 - t;
+      for (let k = 0; k < items.bolts.length; k++) {
+        const bx = lx + items.bolts[k] + Math.sin(t * 9 + k) * 4;
+        const by = ly - t * 34 - k * 4;
+        const sc = 0.7 + 0.45 * fadeB;
+        draw.push(`poly ${n1(Math.max(0.8, 2.6 * fadeB))} #FFE600 ${n1(bx + 2 * sc)} ${n1(by - 8 * sc)} ${n1(bx - 4 * sc)} ${n1(by)} ${n1(bx + 1 * sc)} ${n1(by)} ${n1(bx - 3 * sc)} ${n1(by + 8 * sc)}`);
+        drawSparkle4(draw, bx, by - 4, 4.8 * fadeB, '#FFFFFF');
+      }
     } else if (b.kind === 'juice') {
       if (items.ring && t < 0.45) {
         const rt = t / 0.45, r = 7 + ease(rt) * 28, lw = Math.max(0.7, 2.5 * (1 - rt));
@@ -1189,11 +1570,16 @@ function stepFx() {
           `circle ${n1(dx - r * 0.28)} ${n1(dy - r * 0.28)} ${n1(r * 0.34)} #FFFFFF`);
       }
     }
-    if (draw.length) setLayer(b.slot, { x: b.x, y: b.y, w: b.w, h: b.h, hit: false, draw });
-    else setLayer(b.slot, null);
+    if (draw.length) {
+      setLayer(b.slot, { x: b.x, y: b.y, w: b.w, h: b.h, hit: b.kind === 'onsen_front', draw }, b.scr);
+      b.drawn = liveLayers.has(b.slot);
+    } else {
+      setLayer(b.slot, null);
+      b.drawn = false;
+    }
   }
   if (!fxBursts.length) { fxNextDraw = 0; return 1000; }
-  return 16;
+  return fxBursts.every(b => b.kind === 'onsen_back' || b.kind === 'onsen_front') ? 66 : 16;
 }
 
 // ---------- 可追逐、可拨动的物理橘子（按宠物数动态最多 5 颗，严守总图层 <= 15/16） ----------
@@ -1221,8 +1607,10 @@ function trimOranges(cap = maxToys(), peerOnly = false) {
   }
 }
 
-function spawnOrange(x, y, vx, vy, fromPeer = false) {
-  if (!space || space.full) return null;
+function spawnOrange(x, y, vx, vy, fromPeer = false, scr = '') {
+  const targetScr = normScr(scr || space?.id);
+  const sc = screenOf(targetScr);
+  if (!sc || sc.full) return null;
   trimOranges(maxToys() - 1, fromPeer);
   if (toys.length >= maxToys()) return null;
   const slot = TOY_SLOTS.find(s => !caughtSlots.has(s) && !toys.some(t => t.slot === s));
@@ -1231,29 +1619,29 @@ function spawnOrange(x, y, vx, vy, fromPeer = false) {
   // 连续点扔多颗橘子时尽量错开落点，避免叠在同一处
   let sx = x;
   if (sx == null) {
-    let bestX = rand(space.w * 0.16, space.w * 0.84), bestGap = -1;
+    let bestX = rand(sc.w * 0.16, sc.w * 0.84), bestGap = -1;
     for (let i = 0; i < 6; i++) {
-      const cand = rand(space.w * 0.14, space.w * 0.86);
-      const minGap = toys.length ? Math.min(...toys.map(t => Math.abs(t.x - cand))) : 9999;
+      const cand = rand(sc.w * 0.14, sc.w * 0.86);
+      const minGap = toys.length ? Math.min(...toys.filter(t => (t.scr || '') === targetScr).map(t => Math.abs(t.x - cand))) : 9999;
       if (minGap > bestGap) { bestGap = minGap; bestX = cand; }
       if (minGap > 180) break;
     }
     sx = bestX;
   }
-  const sy = y ?? (barBottom(space) + 24);
-  const origin = clamp(sx, r + 8, space.w - r - 8);
+  const sy = y ?? (barBottom(sc) + 24);
+  const origin = clamp(sx, r + 8, sc.w - r - 8);
   for (let i = 0; i <= 2 * toys.length; i++) {
     const offset = (i % 2 ? 1 : -1) * Math.ceil(i / 2) * (2 * r + 2);
-    sx = clamp(origin + offset, r + 8, space.w - r - 8);
-    if (toys.every(t => Math.hypot(sx - t.x, sy - t.y) >= r + t.r + 1)) break;
+    sx = clamp(origin + offset, r + 8, sc.w - r - 8);
+    if (toys.every(t => (t.scr || '') !== targetScr || Math.hypot(sx - t.x, sy - t.y) >= r + t.r + 1)) break;
   }
   const o = {
-    slot, r,
+    slot, scr: targetScr, r,
     x: sx, y: sy, rally: 0, lastPasser: null, juggles: 0, lastJuggleAt: 0,
     vx: vx ?? rand(-320, 320),
     vy: vy ?? rand(-140, 40),
     rot: 0, rotBin: 0, born: now, groundedAt: null, kicks: 0, grab: null, last: now, drawn: false, move: {}, fromPeer: !!fromPeer, flicked: false,
-    golden: false, curveSpin: 0, superBounce: 0, lastTapAt: 0, nextTrailAt: 0, sumoDone: false,
+    golden: false, challenge: false, curveSpin: 0, superBounce: 0, lastTapAt: 0, nextTrailAt: 0, sumoDone: false,
   };
   toys.push(o);
   drawOrange(o, true);
@@ -1271,7 +1659,7 @@ function hatArt(kind, cx, cy, k, deg, hasFruit) {
   const draw = [];
   if (kind === 'none') return draw;
   const rad = deg * Math.PI / 180, c = Math.cos(rad) * k, s = Math.sin(rad) * k;
-  const base = hasFruit ? (kind === 'towel' ? 7 : -10) : 13;
+  const base = hasFruit ? (kind === 'towel' ? -11 : -10) : 12;
   const xy = (x, y) => `${n1(cx + x * c - (y + base) * s)} ${n1(cy + x * s + (y + base) * c)}`;
   const stroke = (w, color, ...points) => {
     let path = `poly ${n1(w * k)} ${color}`;
@@ -1293,13 +1681,22 @@ function hatArt(kind, cx, cy, k, deg, hasFruit) {
     dot(0, -8, 4.1, '#FFE066');
     dot(-1, -9, 1.4, '#FFF5D0');
   } else if (kind === 'towel') {
-    // 粗圆头笔划叠成两层折巾，转到墙面时条纹也跟着转。
-    stroke(10, '#4A3B32', -13, 0, 13, 0);
-    stroke(7.5, '#F7F5F0', -13, 0, 13, 0);
-    stroke(2, '#7CC6FE', -9, -3, -9, 3);
-    stroke(2, '#7CC6FE', 9, -3, 9, 3);
-    stroke(1.5, '#C7D7E2', -5, 1, 13, 1);
-    stroke(1.5, '#FFFFFF', -5, -2, 12, -2);
+    // 水平时用圆角 rect 画轻巧叠放在橘子顶/脑门顶的小折巾，旋转时用描边跟随角度。
+    if (Math.abs(deg) < 2) {
+      const tw = 24 * k, th = 10.5 * k, tx = cx - tw / 2, ty = cy + (base - 5.2) * k;
+      draw.push(`rect ${n1(tx - 1.1 * k)} ${n1(ty - 1.1 * k)} ${n1(tw + 2.2 * k)} ${n1(th + 2.2 * k)} ${n1(4.2 * k)} #6E5340`);
+      draw.push(`rect ${n1(tx)} ${n1(ty)} ${n1(tw)} ${n1(th)} ${n1(3.4 * k)} #FFFDF9`);
+      draw.push(`rect ${n1(tx + 2.2 * k)} ${n1(ty + 1.4 * k)} ${n1(tw - 4.4 * k)} ${n1(2 * k)} ${n1(1 * k)} #FFFFFFCC`);
+      draw.push(`rect ${n1(tx + 4 * k)} ${n1(ty)} ${n1(2.2 * k)} ${n1(th)} ${n1(0.8 * k)} #7CC6FE`);
+      draw.push(`rect ${n1(tx + tw - 6.2 * k)} ${n1(ty)} ${n1(2.2 * k)} ${n1(th)} ${n1(0.8 * k)} #7CC6FE`);
+      draw.push(`rect ${n1(tx + 1.5 * k)} ${n1(ty + th * 0.56)} ${n1(tw - 3 * k)} ${n1(1.3 * k)} ${n1(0.6 * k)} #C7D7E2AA`);
+    } else {
+      stroke(10, '#6E5340', -11, 0, 11, 0);
+      stroke(7.5, '#FFFDF9', -11, 0, 11, 0);
+      stroke(2, '#7CC6FE', -7.5, -3, -7.5, 3);
+      stroke(2, '#7CC6FE', 7.5, -3, 7.5, 3);
+      stroke(1.4, '#C7D7E2AA', -6, 1.2, 9, 1.2);
+    }
   } else if (kind === 'crown') {
     const rim = [-10, 0, -13, -13, -6, -7, 0, -17, 6, -7, 13, -13, 10, 0, -10, 0];
     stroke(4.5, '#5C3D08', ...rim);
@@ -1317,7 +1714,7 @@ function drawOrange(o, force = false) {
   const inGlove = !!o.grab;
   const gCell = inGlove && (now - o.grab.holdStart < 0.075) ? 0 : 1;
   const golden = !!o.golden || Math.abs(o.curveSpin || 0) > 0.25;
-  if (!force && o.drawn && o.drawX === o.x && o.drawY === o.y && o.drawRot === o.rot && o.inGlove === inGlove && o.wasGolden === golden && (!inGlove || o.gCell === gCell)) return;
+  if (!force && o.drawn && o.drawX === o.x && o.drawY === o.y && o.drawRot === o.rot && o.inGlove === inGlove && o.wasGolden === golden && (!inGlove || o.gCell === gCell) && layerScr.get(o.slot) === normScr(o.scr)) return;
   o.drawX = o.x; o.drawY = o.y; o.drawRot = o.rot;
   const s = inGlove ? o.r * 2 + 96 : golden ? o.r * 2 + 24 : o.r * 2 + 12, x = +(o.x - s / 2).toFixed(1), y = +(o.y - s / 2).toFixed(1);
   const bin = Math.round(((o.rot * 180) / Math.PI) / 4) % 90;
@@ -1346,7 +1743,7 @@ function drawOrange(o, force = false) {
     o.wasGolden = golden;
     o.gCell = gCell;
   }
-  setLayer(o.slot, v);
+  setLayer(o.slot, v, o.scr);
 }
 
 /** 白手套拖拽画圈蓄力（零额外定时器，复用 move 轨迹算 EMA 圆心角累积） */
@@ -1386,6 +1783,7 @@ function accumSpin(g, x, y, fxAt = null) {
 function removeOrange(o) {
   const i = toys.indexOf(o);
   if (i < 0 || o.grab) return;
+  if (o.challenge && challengeActive) finishJuggleChallenge('drop');
   toys.splice(i, 1);
   endLure(o);
   if (capturedLayers.has(o.slot)) {
@@ -1408,6 +1806,7 @@ function assignOranges(allowBar = false, except = null, respectPin = false) {
   if (!free.length) return false;
   const byToy = new Map();
   for (const p of pets) {
+    if (p.chaseToy && (!toys.includes(p.chaseToy) || !sameScr(p, p.chaseToy))) p.chaseToy = null;
     if (p.chaseToy && toys.includes(p.chaseToy) && p.mode !== 'gone') {
       if (!byToy.has(p.chaseToy)) byToy.set(p.chaseToy, []);
       byToy.get(p.chaseToy).push(p);
@@ -1424,6 +1823,7 @@ function assignOranges(allowBar = false, except = null, respectPin = false) {
 
   const candidates = pets.filter(p =>
     p !== except && p.mode !== 'gone' && p.mode !== 'held' && p.mode !== 'fall' && p.mode !== 'slide' && p.mode !== 'wallslide'
+    && !(p.inOnsen && onsenActive) && !(p.onsenEntering && onsenActive)
     && !(p.mode === 'rest' && p.act === 'eat') && !p.stackPreview
     && !keep.has(p)
     && (allowBar || (p.at !== 'bar' && (p.mode === 'rest' || p.mode === 'walk') && p.act !== 'sleep' && !p.then)),
@@ -1431,12 +1831,12 @@ function assignOranges(allowBar = false, except = null, respectPin = false) {
   candidates.sort((a, b) => (a.at === 'bar' ? 1 : 0) - (b.at === 'bar' ? 1 : 0));
   let assigned = keep.size > 0;
   for (const p of candidates) {
-    const pick = free.slice().sort((a, b) => {
+    const pick = free.filter(t => sameScr(p, t)).sort((a, b) => {
       const ca = claimed.get(a) || 0, cb = claimed.get(b) || 0;
       const da = Math.hypot(a.x - p.x, a.y - p.y), db = Math.hypot(b.x - p.x, b.y - p.y);
       return (ca - cb) * 520 + (da - db);
     })[0];
-    if (pick && (p.chaseToy === pick || p.chase(pick, allowBar, respectPin))) {
+    if (pick && (p.chaseToy === pick || withScreen(p.scr, () => p.chase(pick, allowBar, respectPin)))) {
       claimed.set(pick, (claimed.get(pick) || 0) + 1);
       assigned = true;
     }
@@ -1447,11 +1847,15 @@ function assignOranges(allowBar = false, except = null, respectPin = false) {
 const orangeHead = {};
 function stepToys() {
   if (!toys.length || !space || space.full) return 1000;
-  const floor = floorY(space), dock = space.dock?.pos === 0 ? spaceBoxes.dockBox : null;
   let moving = false, held = false;
   for (let i = toys.length - 1; i >= 0; i--) {
     const o = toys[i], dt = Math.min(0.05, Math.max(0.001, now - o.last));
     o.last = now;
+    const sc = screenOf(o.scr);
+    if (!sc || sc.full) { o.scr = ''; }
+    const effSc = screenOf(o.scr);
+    const effBoxes = effSc._boxes ?? (effSc._boxes = layoutBoxes(effSc));
+    const floor = floorY(effSc), dock = effSc.dock?.pos === 0 ? effBoxes.dockBox : null;
     if (o.receiver && (now > o.passUntil || o.receiver.chaseToy !== o)) o.receiver = null;
     // 只要还有卡皮巴拉在积极追赶，就自动续命不半路消失
     for (const p of pets) if (p.chaseToy === o && (p.mode === 'walk' || p.mode === 'hop')) {
@@ -1461,8 +1865,9 @@ function stepToys() {
     if (now - o.born > 35 && !o.grab) { removeOrange(o); continue; }
     if (o.grab) { held = true; continue; }
     const wasY = o.y;
-    // 屏幕上方外侧同样用紧凑回拉重力，避免甩出屏幕上沿后久久不回
-    o.vy += (o.y < 0 ? 5200 : 2100) * dt;
+    // 屏幕上方外侧同样用紧凑回拉重力；颠球挑战橘子重力略柔和方便反应
+    const gToy = o.y < 0 ? 5200 : (o.challenge ? 1280 : 2100);
+    o.vy += gToy * dt;
     // 链球蓄力马格努斯香蕉球弧线偏转
     if (Math.abs(o.curveSpin || 0) > 0.12 && o.groundedAt == null) {
       o.vx += -o.vy * o.curveSpin * 0.52 * dt;
@@ -1472,31 +1877,52 @@ function stepToys() {
       o.rot += o.curveSpin * 5 * dt;
       if (now >= (o.nextTrailAt || 0)) {
         o.nextTrailAt = now + 0.14;
-        spawnFx('spark', o.x, o.y, { dir: Math.sign(o.vx) || 1 });
+        spawnFx('spark', o.x, o.y, { dir: Math.sign(o.vx) || 1, scr: o.scr });
       }
     }
     o.x += o.vx * dt;
     o.y += o.vy * dt;
     if (Math.abs(o.vx) > 6) o.rot += (o.vx * dt) / o.r;
-    if (o.x < o.r + 4 || o.x > space.w - o.r - 4) { o.x = clamp(o.x, o.r + 4, space.w - o.r - 4); o.vx *= -0.72; }
+    if (o.x < o.r + 4 || o.x > effSc.w - o.r - 4) {
+      const edge = o.x < o.r + 4 ? 'left' : 'right';
+      const nb = Math.abs(o.vx) > 160 ? findNeighborScreen(o.scr, edge, o.x, o.y) : null;
+      if (nb) {
+        o.scr = nb.scr;
+        o.x = edge === 'left' ? nb.space.w - o.r - 10 : o.r + 10;
+        o.y = clamp(nb.y, o.r + 8, floorY(nb.space) - o.r - 8);
+        moving = true;
+        continue;
+      }
+      o.x = clamp(o.x, o.r + 4, effSc.w - o.r - 4);
+      o.vx *= -0.72;
+    }
     // 如果 Dock 刚升起盖住了橘子，把橘子托到 Dock 上沿或顺滑推到外侧，不埋在 Dock 后面
     let ground = floor;
+    let onDockSurface = false;
     if (dock && o.x >= dock.l - o.r && o.x <= dock.r + o.r) {
-      if (wasY + o.r <= dock.t + 12 && o.y + o.r >= dock.t) ground = dock.t;
-      else if (o.y + o.r > dock.t + 12) { o.y = dock.t - o.r; o.vy = Math.min(o.vy, -180); ground = dock.t; }
+      if (wasY + o.r <= dock.t + 12 && o.y + o.r >= dock.t) { ground = dock.t; onDockSurface = true; }
+      else if (o.y + o.r > dock.t + 12) { o.y = dock.t - o.r; o.vy = Math.min(o.vy, -180); ground = dock.t; onDockSurface = true; }
     }
     if (o.y + o.r >= ground) {
       o.y = ground - o.r;
       o.curveSpin = 0;
+      if (onDockSurface && (Math.abs(o.vy) > 140 || Math.abs(o.vx) > 160)) {
+        pokeDockAt(o.scr, o.x, clamp(o.vx * 0.025, -10, 10), Math.abs(o.vy) > 140 ? 9 : 4);
+      }
       if (o.receiver && now >= o.passAt - 0.06 && Math.abs(o.receiver.x - o.x) < o.receiver.half + o.r) {
         // 接球点落在鼻尖，先卸掉落地反弹速度，下一步由接球者决定回顶或吃掉。
         o.vx = o.vy = 0;
         o.passAt = now;
+      } else if (o.challenge && challengeActive) {
+        o.vy = 0; o.vx *= Math.exp(-4.5 * dt);
+        o.challenge = false;
+        o.golden = false;
+        finishJuggleChallenge('drop');
       } else if (o.superBounce > 0 && Math.abs(o.vy) > 130) {
         o.superBounce--;
         o.vy = -Math.max(460, Math.abs(o.vy) * 0.84);
         o.vx = clamp(o.vx * 0.94 + rand(-90, 90), -620, 620);
-        spawnFx('juice', o.x, ground - 4);
+        spawnFx('juice', o.x, ground - 4, { scr: o.scr });
       } else if (Math.abs(o.vy) > 150) { o.vy *= -0.52; o.vx *= 0.86; }
       else { o.vy = 0; o.vx *= Math.exp(-3.2 * dt); if (Math.abs(o.vx) < 8) o.vx = 0; }
     }
@@ -1507,14 +1933,15 @@ function stepToys() {
     // 地面快速滚来的橘子：光头卡皮巴拉一鼻子挑回脑门；用户拨/甩来的橘子还能反脚足球盘带回弹
     if (o.groundedAt != null && !o.receiver && Math.abs(o.vx) >= 165 && now - o.born > 0.06 && on('creative')) {
       for (const p of pets) {
-        if (p.grab || p.mode !== 'rest' || p.act === 'sleep' || p.act === 'eat'
+        if (!sameScr(p, o) || p.grab || p.mode !== 'rest' || p.act === 'sleep' || p.act === 'eat'
             || (o.poppedBy === p && now - o.born < 0.45)
             || Math.abs(o.y + o.r - p.y) > 10 || Math.abs(o.x - p.x) > p.half * 0.85 + o.r) continue;
         if (!p.hasOrange && !p.stackRider) {
           removeOrange(o);
           p.restoreOrange();
           p.squash(1.12, 0.88);
-          spawnFx('crown_pop', p.x, p.y - p.headH);
+          playSfx('pop', 0.22);
+          spawnFx('crown_pop', p.x, p.y - p.headH, { scr: p.scr });
           p.say(L('一鼻子挑上头顶！', 'Snout-flipped onto my head!'), 1.4);
           p.next = 0;
           break;
@@ -1529,7 +1956,8 @@ function stepToys() {
           p.face = dir;
           p.squash(1.1, 0.9);
           p.play(['glad', 0.75], ['idle', 1]);
-          spawnFx('spark', o.x, o.y, { dir });
+          playSfx('boop', 0.20);
+          spawnFx('spark', o.x, o.y, { dir, scr: o.scr });
           p.say(L('看我足球盘带！', 'Soccer boop!'), 1.2);
           p.next = 0; moving = true;
           break;
@@ -1540,7 +1968,7 @@ function stepToys() {
     // 高速用户飞橘擦过 3 层以上叠罗汉身体：震出摇晃波并只震落塔尖多余皇冠（绝不撞塌水豚塔）
     if (o.flicked && playfulPhysics() && Math.hypot(o.vx, o.vy) > 520 && now - o.lastJuggleAt > 0.25) {
       for (const p of pets) {
-        if (p.grab || !p.stackRider || p.stackHost) continue;
+        if (!sameScr(p, o) || p.grab || !p.stackRider || p.stackHost) continue;
         const tower = p.tower();
         if (tower.length < 3) continue;
         const spire = tower[tower.length - 1];
@@ -1549,7 +1977,7 @@ function stepToys() {
           o.vx = -o.vx * 0.55; o.vy = -Math.max(220, Math.abs(o.vy) * 0.5);
           p.swayUntil = Math.max(p.swayUntil || 0, now + 4.5);
           tower.forEach((m, idx) => { m.waveAt = now + idx * 0.045; m.waveStrength = 0.14; m.next = 0; });
-          spawnFx('juice', o.x, o.y);
+          spawnFx('juice', o.x, o.y, { scr: o.scr });
           if (spire.extraOranges > 0 && spire.blowOrange(Math.sign(o.vx) || 1)) {
             spire.say(L('谁拿橘子砸塔！皇冠晃掉啦！', 'Orange sniper shook my crown off!'), 1.6, 'oops');
           } else {
@@ -1563,12 +1991,24 @@ function stepToys() {
     // 接力传球有指定接收者。其它飞行橘子每帧只允许一只宠物触球。
     if (o.groundedAt != null || o.receiver || Math.hypot(o.vx, o.vy) <= 140 || now - o.born <= 0.04 || now - o.lastJuggleAt <= 0.16) continue;
     for (const p of pets) {
-      if (p.grab || p.stackRider || p.act === 'sleep' || p.act === 'eat'
+      if (!sameScr(p, o) || p.grab || p.stackRider || p.act === 'sleep' || p.act === 'eat'
           || (o.poppedBy === p && now - o.born < 0.35)
           || (p.mode !== 'rest' && p.mode !== 'walk' && p.mode !== 'wallcling' && p.mode !== 'stack')) continue;
       const head = p.headPos(orangeHead);
       const isCascade = o.stackCascade === p && o.vy > 0 && now - o.born > 0.16;
-      if (Math.hypot(o.x - head.x, o.y - head.y) > (isCascade ? 46 : 32) * p.k + o.r) continue;
+      if (Math.hypot(o.x - head.x, o.y - head.y) > (isCascade ? 46 : o.challenge ? 48 : 32) * p.k + o.r) continue;
+      if (o.challenge && challengeActive && o.vy > 40) {
+        o.lastJuggleAt = now;
+        o.y = head.y - o.r - 4;
+        o.vy = -rand(520, 620);
+        o.vx = clamp(rand(-140, 140) + p.face * 45, -240, 240);
+        recordChallengeHit(o, false);
+        p.squash(1.12, 0.88);
+        spawnFx('crown_pop', head.x, head.y, { scr: p.scr });
+        p.say(L(`颠球 x${challengeCombo}！`, `Juggle x${challengeCombo}!`), 1.1, 'orange');
+        p.next = 0; moving = true;
+        break;
+      }
       if (isCascade) {
         if (!p.hasOrange) {
           removeOrange(o);
@@ -1724,21 +2164,46 @@ function toyMouseEvent(o, e) {
   if (e.type === 'wheel') {
     if (!on('creative') || o.grab) return;
     const dir = (Number(e.delta) || 1) > 0 ? 1 : -1;
+    if (o.challenge && challengeActive) {
+      o.vy = -560;
+      o.vx = clamp(o.vx + dir * 180, -480, 480);
+      o.groundedAt = null; o.born = now;
+      recordChallengeHit(o, true);
+      spawnFx('crown_pop', o.x, o.y, { scr: o.scr });
+      return;
+    }
     o.vx = clamp(o.vx + dir * 360, -980, 980);
     o.vy = Math.min(o.vy, -240);
     o.groundedAt = null; o.born = now; o.flicked = true;
-    spawnFx('spark', o.x, o.y + o.r * 0.5, { dir: -dir });
+    playSfx('boop', 0.18);
+    spawnFx('spark', o.x, o.y + o.r * 0.5, { dir: -dir, scr: o.scr });
     assignOranges(false);
     return;
   }
   if (e.button !== 0 && e.type !== 'move') return;
   if (e.type === 'down') {
+    if (o.challenge && challengeActive) {
+      o.vy = -580;
+      o.vx = clamp(rand(-150, 150) + (o.x - e.x) * 4, -460, 460);
+      o.groundedAt = null; o.born = now;
+      recordChallengeHit(o, true);
+      spawnFx('crown_pop', o.x, o.y, { scr: o.scr });
+      drawOrange(o);
+      return;
+    }
     o.grab = { x: e.x, y: e.y, holdStart: now, stillSince: now, stillPos: { x: o.x, y: o.y }, crew: [],
       path: [{ x: e.x, y: e.y, t: now }] };
     o.born = now; o.groundedAt = null; o.vx = o.vy = o.rally = 0; o.lastPasser = o.receiver = null; o.flicked = false;
     for (const p of pets) if (p.chaseToy === o) { p.chaseToy = null; p.then = null; }
   }
   if (e.type === 'move' && o.grab) {
+    if (e.over && screensById.has(e.over.screen) && on('multiscreen')) {
+      const targetScr = normScr(e.over.screen);
+      if (!screenOf(targetScr).full && targetScr !== o.scr) {
+        o.scr = targetScr;
+        e = { ...e, x: e.over.x, y: e.over.y };
+      }
+    }
     o.x = e.x; o.y = e.y; o.vx = 0; o.vy = 0;
     const g = o.grab;
     if (Math.hypot(o.x - g.stillPos.x, o.y - g.stillPos.y) > 36) {
@@ -1751,11 +2216,19 @@ function toyMouseEvent(o, e) {
   }
   if (e.type === 'up' && (e.button ?? 0) === 0 && o.grab) {
     const g = o.grab;
+    if (e.over && screensById.has(e.over.screen) && on('multiscreen')) {
+      const targetScr = normScr(e.over.screen);
+      if (!screenOf(targetScr).full && targetScr !== o.scr) {
+        o.scr = targetScr;
+        e = { ...e, x: e.over.x, y: e.over.y };
+      }
+    }
     const tv = throwVel(g.path, e.x, e.y, 0.34, 1750);
     o.x = e.x; o.y = e.y; o.grab = null; o.born = now;
     endLure(o);
     const spd = Math.hypot(tv.vx, tv.vy);
     if (on('creative') && spd < 360 && !g.charged && wearOrange(o)) return;
+    playSfx('pop', 0.20);
     if (spd > 40) {
       o.vx = tv.vx;
       o.vy = tv.vy;
@@ -1763,7 +2236,7 @@ function toyMouseEvent(o, e) {
       if (g.charged && spd > 180) {
         o.golden = true;
         o.curveSpin = g.charged * clamp(spd * 0.0052, 2.4, 6.2);
-        spawnFx('juice', o.x, o.y);
+        spawnFx('juice', o.x, o.y, { scr: o.scr });
       }
     } else if (on('creative') && now - (o.lastTapAt || 0) < 0.36) {
       // 双击地面橘子 -> 充能为 3 连高弹黄金橘！
@@ -1773,7 +2246,7 @@ function toyMouseEvent(o, e) {
       o.vx = rand(-460, 460);
       o.vy = -780;
       o.flicked = true;
-      spawnFx('juice', o.x, o.y);
+      spawnFx('juice', o.x, o.y, { scr: o.scr });
       assignOranges(true);
       return;
     } else {
@@ -1894,6 +2367,1017 @@ function timeLine(at = 'floor', pet = null) {
 
 // ---------- 状态 ----------
 let space = null, now = time(), pets = [], picked = null, fed = desk.storage.get('fed', 0);
+let bestJuggle = Number(desk.storage.get('bestJuggle', 0)) || 0;
+let layerVisible = true;
+// 温泉泡汤状态与自动隐藏 Dock 记忆
+const lastDockByScr = new Map();
+let savedOnsenPos = desk.storage.get('onsenPos', null);
+let onsenActive = false, onsenEndsAt = 0, onsenTimer = 0;
+// 橘子颠球挑战赛状态
+let challengeActive = false, challengeCombo = 0, challengeToy = null, challengeClearTimer = 0;
+// 音乐律动状态
+let curMedia = null, specUnsub = null, specAvgBass = 0.08, specLastBeatAt = 0, lastLyricSayAt = 0;
+// 电脑状态陪伴状态
+let lastPowerInfo = null, lastStatsSampleAt = 0, lastCpuSayAt = 0, lastMemSayAt = 0, sysStatsTimer = 0;
+let lastBarItemPokeAt = 0;
+
+function updateIslandActivity() {
+  if (typeof desk.island !== 'function') return;
+  try {
+    if (challengeActive) {
+      const pct = clamp(Math.round((challengeCombo / Math.max(10, bestJuggle)) * 100), 8, 100);
+      desk.island({
+        text: L(`颠球 ${challengeCombo} 连击`, `Juggle x${challengeCombo}`),
+        sub: L(`最高纪录 ${bestJuggle}`, `Best ${bestJuggle}`),
+        icon: 'E99A',
+        color: '#FF9F1C',
+        level: 'active',
+        value: pct,
+      });
+    } else if (onsenActive) {
+      const left = Math.max(0, Math.ceil(onsenEndsAt - time()));
+      const pct = clamp(Math.round(((180 - left) / 180) * 100), 4, 100);
+      desk.island({
+        text: L('水豚泡汤中', 'Onsen bath'),
+        sub: L('放松肩颈喝口水～', 'Relax & hydrate~'),
+        icon: 'E99A',
+        color: '#7CC6FE',
+        level: 'passive',
+        value: pct,
+      });
+    } else {
+      desk.island(null);
+    }
+  } catch { /* 旧版或未启用灵动岛时静默忽略 */ }
+}
+
+function onsenMetrics(batherCount, samplePets, sc) {
+  const n = Math.max(1, batherCount | 0);
+  const family = n >= 3;
+  const avgK = samplePets.length ? samplePets.reduce((s, p) => s + p.fullK, 0) / samplePets.length : baseSize(0);
+  const minK = samplePets.length ? Math.min(...samplePets.map(p => p.fullK)) : baseSize(0);
+  const scaleFactor = clamp(avgK / 0.667, 0.82, 1.16);
+  const maxW = Math.min(316, Math.max(168, (sc?.w ?? 1280) - 32));
+  const rawW = family ? (184 + n * 26) * scaleFactor : (n <= 1 ? 188 : 208) * scaleFactor;
+  const w = quant4(clamp(rawW, family ? Math.min(232, maxW) : 168, family ? maxW : Math.min(232, maxW)));
+  const h = w / 4;
+  const baseOff = h * (8 / 128);
+  const rimMidH = h * (39 / 128);
+  const waterH = h * (60 / 128);
+  const backRimH = h * (104 / 128);
+  const innerHalf = w * ((family ? 214 : 198) / 512);
+  return {
+    family,
+    cellBack: family ? 2 : 0,
+    cellFront: family ? 3 : 1,
+    w, h, baseOff, rimMidH, waterH, backRimH, innerHalf, avgK, minK,
+  };
+}
+
+function onsenBatherY(pool, p) {
+  if (!pool || !p) return pool?.y ?? 0;
+  const subCell = (p.act === 'sleep' || p.act === 'lie') ? 13.5 : p.act === 'glad' ? 18.5 : 22.5;
+  return clamp(pool.y - pool.waterH + subCell * p.k, pool.y - pool.waterH + 5, pool.y - 2);
+}
+
+function onsenSlotX(pool, idx, total, p) {
+  const half = p?.half ?? ((CELL.bw * (pool?.avgK ?? baseSize(0))) / 2);
+  const innerL = pool.innerL ?? (pool.cx - pool.w * 0.39);
+  const innerR = pool.innerR ?? (pool.cx + pool.w * 0.39);
+  const pad = Math.min((innerR - innerL) * 0.42, Math.max(16, half * 0.62));
+  if (total <= 1) return clamp(pool.cx, innerL + pad, innerR - pad);
+  const span = Math.max(24, (innerR - innerL) - pad * 2);
+  const step = Math.min(62, span / Math.max(1, total - 1));
+  const off = (idx - (total - 1) * 0.5) * step;
+  return clamp(pool.cx + off, innerL + pad, innerR - pad);
+}
+
+function isOverOnsenPool(pet, cx, cy) {
+  if (!onsenActive || !onsenPool || !sameScr(pet, onsenPool)) return false;
+  const topY = onsenPool.y - onsenPool.backRimH - pet.headH * 0.75;
+  const botY = onsenPool.y + 24;
+  return (cx >= onsenPool.l - 16 && cx <= onsenPool.r + 16 && cy >= topY && cy <= botY)
+    || (pet.x >= onsenPool.innerL - 12 && pet.x <= onsenPool.innerR + 12 && pet.y >= topY && pet.y <= botY);
+}
+
+function syncOnsenWinAnchor(pool) {
+  if (!pool || pool.at !== 'win') { if (pool) pool.winAnchor = null; return; }
+  const sc = screenOf(pool.scr);
+  const win = sc?.windows?.find(w => w.id === pool.id);
+  pool.winAnchor = win ? { id: win.id, x: win.x, y: win.y } : null;
+}
+
+function rebalanceOnsenBathers(resizeIfNeeded = true) {
+  if (!onsenActive || !onsenPool) return;
+  const pool = onsenPool;
+  const sc = screenOf(pool.scr);
+  if (!sc || sc.full) return;
+  const bathers = pets
+    .filter(p => p.inOnsen && !p.removed && p.mode !== 'gone' && p.mode !== 'held' && sameScr(p, pool))
+    .sort((a, b) => a.x - b.x || a.i - b.i);
+  if (resizeIfNeeded && !onsenGrab && bathers.length >= 1) {
+    const m = onsenMetrics(bathers.length, bathers, sc);
+    let maxW = m.w;
+    if (pool.at === 'dock') {
+      const scBoxes = sc === space ? spaceBoxes : layoutBoxes(sc);
+      const dockBox = sc.dock?.pos === 0 ? scBoxes.dockBox : null;
+      if (dockBox) maxW = Math.min(maxW, Math.max(168, dockBox.r - dockBox.l - 12));
+    }
+    const changed = Math.abs(maxW - pool.w) >= 14 || m.family !== pool.family;
+    if (changed) {
+      const nextW = quant4(maxW);
+      const nextH = nextW / 4;
+      const scaleH = nextH / Math.max(1, m.h);
+      Object.assign(pool, {
+        family: m.family, cellBack: m.cellBack, cellFront: m.cellFront,
+        w: nextW, h: nextH,
+        baseOff: m.baseOff * scaleH, rimMidH: m.rimMidH * scaleH, waterH: m.waterH * scaleH, backRimH: m.backRimH * scaleH,
+        innerHalf: nextW * ((m.family ? 214 : 198) / 512), avgK: m.avgK, minK: m.minK,
+      });
+      const cx = clamp(pool.cx, pool.w * 0.5 + 8, Math.max(pool.w * 0.5 + 8, sc.w - pool.w * 0.5 - 8));
+      pool.cx = cx;
+      pool.l = cx - pool.w * 0.5;
+      pool.r = cx + pool.w * 0.5;
+      pool.innerL = cx - pool.innerHalf;
+      pool.innerR = cx + pool.innerHalf;
+      renderOnsenBurst(pool);
+    }
+  }
+  bathers.forEach((p, idx) => {
+    p.at = pool.at; p.id = pool.id; p.k = p.fullK;
+    p.x = onsenSlotX(pool, idx, bathers.length, p);
+    p.y = onsenBatherY(pool, p);
+    p.face = bathers.length <= 1 ? p.face : (p.x <= pool.cx ? 1 : -1);
+    p.draw();
+    if (p.talk && p.talk.until > now) p.updateTalk();
+  });
+  ensureOnsenZ();
+}
+
+function enterOnsenBath(p, preferX = null, splashMsg = '') {
+  if (!onsenActive || !onsenPool || !p || p.removed) return false;
+  const pool = onsenPool;
+  const riders = [];
+  if (p.stackRider) {
+    for (let up = p.stackRider; up; up = up.stackRider) riders.push(up);
+  }
+  p.detachHost();
+  if (riders.length) {
+    p.stackRider = null;
+    for (const r of riders) { r.stackHost = null; r.stackRider = null; r.manualStack = false; r.stackStayUntil = 0; }
+  }
+  const group = [p, ...riders];
+  group.forEach((m, gi) => {
+    Object.assign(m, {
+      scr: pool.scr, inOnsen: true, onsenEntering: false, userMoved: false,
+      mode: 'rest', act: 'sit', at: pool.at, id: pool.id, k: m.fullK,
+      trip: null, then: null, meet: null, chaseToy: null, followTarget: null, lureToy: null,
+      goal: undefined, plan: [], back: false, vx: 0, v: 0, spinV: 0, tilt: 0, wallDir: 0,
+      barBroken: false, bounces: 0, maxImpactV: 0, since: now, until: now + rand(8, 14),
+      nextSteamAt: now + rand(2, 6), next: 0,
+    });
+    m.winBroken.clear();
+    if (preferX != null) {
+      const off = gi ? (gi % 2 ? 1 : -1) * Math.ceil(gi / 2) * 28 : 0;
+      m.x = clamp(preferX + off, pool.innerL + 10, pool.innerR - 10);
+    }
+    m.y = onsenBatherY(pool, m);
+    m.face = m.x <= pool.cx ? 1 : -1;
+    m.squash(1.08, 0.92, true);
+  });
+  rebalanceOnsenBathers(true);
+  const sc = screenOf(pool.scr);
+  withScreen(pool.scr, () => {
+    spawnFx('splash', p.x, pool.y - pool.waterH, { dir: p.face, scr: pool.scr });
+    playSfx('splash', 0.22);
+    if (pool.at === 'dock' && sc && !sc.full) pokeDockAt(pool.scr, p.x, 0, 6);
+  });
+  if (splashMsg) p.say(splashMsg, 1.8, 'happy');
+  ensureOnsenZ();
+  return true;
+}
+
+function redirectOnsenEntering() {
+  if (!onsenActive || !onsenPool) return;
+  const pool = onsenPool;
+  const sc = screenOf(pool.scr);
+  if (!sc || sc.full) return;
+  const waiting = pets.filter(p => p.onsenEntering && !p.removed && !p.grab && sameScr(p, pool));
+  if (!waiting.length) return;
+  withScreen(pool.scr, () => {
+    const targetSpot = spots(sc, baseSize(0)).find(q => q.at === pool.at && q.id === pool.id && inside(q, pool.cx, 12))
+      ?? { at: pool.at, id: pool.id, l: pool.innerL, r: pool.innerR, y: pool.y, k: baseSize(0) };
+    waiting.forEach((p, idx) => {
+      const slotX = onsenSlotX(pool, idx, waiting.length, p);
+      const onArrive = () => {
+        if (!onsenActive || !onsenPool || p.grab || p.mode === 'held') { p.onsenEntering = false; return; }
+        enterOnsenBath(p, slotX);
+      };
+      if (p.here && p.here.at === targetSpot.at && p.here.id === targetSpot.id) {
+        p.walk(slotX, false, onArrive);
+      } else {
+        p.chaseToy = null;
+        p.go(targetSpot, slotX, false, true, true);
+        p.then = onArrive;
+      }
+      p.next = 0;
+    });
+  });
+}
+
+function resolveOnsenPool(scr, ignoreSaved = false, batherCountOverride = null) {
+  const targetScr = normScr(scr);
+  const sc = screenOf(targetScr);
+  if (!sc || sc.full) return null;
+  const activePets = pets.filter(p => !p.removed && p.mode !== 'gone');
+  const crew = activePets.filter(p => sameScr(p, { scr: targetScr }));
+  const sample = crew.length ? crew : activePets;
+  const batherN = batherCountOverride ?? Math.max(1, sample.length);
+  const m = onsenMetrics(batherN, sample, sc);
+  const minK = m.minK, avgK = m.avgK;
+  const pinned = pinZone();
+  const scBoxes = sc === space ? spaceBoxes : layoutBoxes(sc);
+  const dockBox = sc.dock?.pos === 0 ? scBoxes.dockBox : null;
+  const memDock = dockBox ?? lastDockByScr.get(targetScr) ?? { l: sc.w * 0.30, r: sc.w * 0.70, y: floorY(sc) };
+  const segs = spots(sc, minK);
+  const anchorPet = (picked && sameScr(picked, { scr: targetScr }) ? picked : sample[0]) ?? null;
+  const fitWidth = (maxW) => {
+    const w = quant4(clamp(m.w, Math.min(168, maxW), Math.min(316, maxW)));
+    const h = w / 4;
+    const scaleH = h / Math.max(1, m.h);
+    return {
+      w, h,
+      baseOff: m.baseOff * scaleH, rimMidH: m.rimMidH * scaleH, waterH: m.waterH * scaleH, backRimH: m.backRimH * scaleH,
+      innerHalf: w * ((m.family ? 214 : 198) / 512),
+    };
+  };
+
+  let chosen = null;
+  // 步骤 A：优先恢复用户手动摆放的记忆位置（且当前不与已展开 Dock 冲突）
+  if (!ignoreSaved && savedOnsenPos && Number.isFinite(savedOnsenPos.rx) && normScr(savedOnsenPos.scr) === targetScr) {
+    const wantCx = clamp(savedOnsenPos.rx * sc.w, 84, sc.w - 84);
+    if (savedOnsenPos.at === 'dock' && dockBox && (pinned === 'free' || pinned === 'dock')) {
+      const ds = segs.find(q => q.at === 'dock');
+      if (ds) {
+        const fw = fitWidth(Math.max(168, dockBox.r - dockBox.l - 12));
+        const cx = clamp(wantCx, dockBox.l + fw.w * 0.5 + 6, dockBox.r - fw.w * 0.5 - 6);
+        chosen = { at: 'dock', id: ds.id, y: ds.y, cx, ...fw };
+      }
+    } else if (savedOnsenPos.at === 'win' && (pinned === 'free' || pinned === 'win')) {
+      const ws = segs.filter(q => q.at === 'win' && q.r - q.l >= 140)
+        .sort((a, b) => Math.abs((a.l + a.r) * 0.5 - wantCx) - Math.abs((b.l + b.r) * 0.5 - wantCx))[0];
+      if (ws) {
+        const fw = fitWidth(Math.max(168, ws.r - ws.l + avgK * 52));
+        const cx = clamp(wantCx, Math.max(8, ws.l - avgK * 24 + fw.w * 0.5), Math.min(sc.w - 8, ws.r + avgK * 24 - fw.w * 0.5));
+        chosen = { at: 'win', id: ws.id, y: ws.y, cx, ...fw };
+      }
+    } else if (savedOnsenPos.at === 'floor' && (pinned === 'free' || pinned === 'floor')) {
+      const fw = fitWidth(sc.w - 32);
+      const cx = clamp(wantCx, fw.w * 0.5 + 16, sc.w - fw.w * 0.5 - 16);
+      const hitsDock = dockBox && cx - fw.w * 0.5 < dockBox.r + 12 && cx + fw.w * 0.5 > dockBox.l - 12;
+      if (!hitsDock) chosen = { at: 'floor', id: undefined, y: floorY(sc), cx, ...fw };
+    }
+  }
+
+  // 步骤 B：按当前交互水豚自然就近选址（Dock / 窗顶 / 地面舒适侧翼区）
+  if (!chosen && (pinned === 'dock' || (pinned === 'free' && anchorPet?.at === 'dock')) && dockBox) {
+    const ds = segs.find(q => q.at === 'dock');
+    if (ds) {
+      const fw = fitWidth(Math.max(168, dockBox.r - dockBox.l - 12));
+      const wantCx = anchorPet?.x ?? (dockBox.l + dockBox.r) * 0.5;
+      const cx = clamp(wantCx, dockBox.l + fw.w * 0.5 + 6, dockBox.r - fw.w * 0.5 - 6);
+      chosen = { at: 'dock', id: ds.id, y: ds.y, cx, ...fw };
+    }
+  }
+  if (!chosen && (pinned === 'win' || (pinned === 'free' && anchorPet?.at === 'win'))) {
+    const wsList = segs.filter(q => q.at === 'win' && q.r - q.l >= 140);
+    const ws = (anchorPet && wsList.find(q => q.id === anchorPet.id))
+      ?? wsList.sort((a, b) => (b.r - b.l) - (a.r - a.l))[0];
+    if (ws) {
+      const fw = fitWidth(Math.max(168, ws.r - ws.l + avgK * 52));
+      const wantCx = anchorPet?.x ?? (ws.l + ws.r) * 0.5;
+      const cx = clamp(wantCx, Math.max(8, ws.l - avgK * 24 + fw.w * 0.5), Math.min(sc.w - 8, ws.r + avgK * 24 - fw.w * 0.5));
+      chosen = { at: 'win', id: ws.id, y: ws.y, cx, ...fw };
+    }
+  }
+  if (!chosen) {
+    const fy = floorY(sc);
+    const edgePad = clamp(Math.round(sc.w * 0.075), 96, 170);
+    const buildSpans = pad => ({
+      left: { l: pad, r: Math.max(pad, memDock.l - 22) },
+      right: { l: Math.min(sc.w - pad, memDock.r + 22), r: sc.w - pad },
+    });
+    let spans = buildSpans(edgePad);
+    if (spans.left.r - spans.left.l < m.w + 16 && spans.right.r - spans.right.l < m.w + 16) {
+      spans = buildSpans(28);
+    }
+    const leftW = spans.left.r - spans.left.l, rightW = spans.right.r - spans.right.l;
+    const dockFallback = () => {
+      const ds = segs.find(q => q.at === 'dock');
+      if (!ds || !dockBox) return null;
+      const fw = fitWidth(Math.max(168, dockBox.r - dockBox.l - 12));
+      return { at: 'dock', id: ds.id, y: ds.y, cx: (dockBox.l + dockBox.r) * 0.5, ...fw };
+    };
+    if (leftW < 156 && rightW < 156) {
+      const fw = fitWidth(sc.w - 32);
+      chosen = dockFallback() ?? { at: 'floor', id: undefined, y: fy, cx: sc.w * 0.5, ...fw };
+    } else {
+      const meanX = sample.length ? sample.reduce((s, p) => s + p.x, 0) / sample.length : sc.w * 0.25;
+      const wantX = anchorPet ? anchorPet.x * 0.65 + meanX * 0.35 : meanX;
+      let span, side;
+      if (wantX <= spans.left.r && leftW >= 156) { span = spans.left; side = 'left'; }
+      else if (wantX >= spans.right.l && rightW >= 156) { span = spans.right; side = 'right'; }
+      else if (leftW >= 156 && (rightW < 156 || Math.abs(wantX - memDock.l) <= Math.abs(wantX - memDock.r))) { span = spans.left; side = 'left'; }
+      else { span = spans.right; side = 'right'; }
+      const fw = fitWidth(Math.max(168, span.r - span.l - 8));
+      let cx;
+      if (wantX >= span.l && wantX <= span.r) cx = clamp(wantX, span.l + fw.w * 0.5, span.r - fw.w * 0.5);
+      else cx = side === 'left' ? clamp(span.r - fw.w * 0.5 - 12, span.l + fw.w * 0.5, span.r - fw.w * 0.5)
+                                : clamp(span.l + fw.w * 0.5 + 12, span.l + fw.w * 0.5, span.r - fw.w * 0.5);
+      chosen = { at: 'floor', id: undefined, y: fy, cx, ...fw };
+    }
+  }
+  if (!chosen) return null;
+  const pool = {
+    scr: targetScr, family: m.family, cellBack: m.cellBack, cellFront: m.cellFront,
+    ...chosen,
+    l: chosen.cx - chosen.w * 0.5, r: chosen.cx + chosen.w * 0.5,
+    innerL: chosen.cx - chosen.innerHalf, innerR: chosen.cx + chosen.innerHalf,
+    minK, avgK, backSlot: null, frontSlot: null, winAnchor: null,
+  };
+  syncOnsenWinAnchor(pool);
+  return pool;
+}
+
+function clearOnsenBursts() {
+  for (let i = fxBursts.length - 1; i >= 0; i--) {
+    if (fxBursts[i].kind === 'onsen_back' || fxBursts[i].kind === 'onsen_front') {
+      setLayer(fxBursts[i].slot, null);
+      fxBursts.splice(i, 1);
+    }
+  }
+}
+
+function renderOnsenBurst(pool) {
+  clearOnsenBursts();
+  if (!pool || !space || space.full) return;
+  if (liveLayers.size > 13) clearAllFx(false);
+  if (liveLayers.size > 13 && toys.length > 0) {
+    trimOranges(Math.max(0, toys.length - (liveLayers.size - 13)));
+  }
+  if (liveLayers.size > 13) {
+    const talking = pets.filter(p => p.talk && liveLayers.has(`say${p.i}`))
+      .sort((a, b) => (a.talk?.until ?? 0) - (b.talk?.until ?? 0));
+    for (const p of talking) {
+      if (liveLayers.size <= 13) break;
+      p.talk = null;
+      setLayer(`say${p.i}`, null);
+    }
+  }
+  const left = Math.max(120, Math.ceil(onsenEndsAt - time()));
+  const baseOpts = {
+    poolW: pool.w, poolH: pool.h, baseOff: pool.baseOff, waterH: pool.waterH,
+    backRimH: pool.backRimH, rimMidH: pool.rimMidH, dur: left, scr: pool.scr,
+  };
+  spawnFx('onsen_back', pool.cx, pool.y, { ...baseOpts, cell: pool.cellBack });
+  const backB = fxBursts.find(b => b.kind === 'onsen_back');
+  pool.backSlot = backB?.slot ?? null;
+  spawnFx('onsen_front', pool.cx, pool.y, { ...baseOpts, cell: pool.cellFront, citrusCount: pool.w >= 175 ? 2 : 1 });
+  const frontB = fxBursts.find(b => b.kind === 'onsen_front');
+  pool.frontSlot = frontB?.slot ?? null;
+  fxNextDraw = 0;
+  stepFx();
+  ensureOnsenZ();
+}
+
+function ensureOnsenLayers() {
+  if (!onsenActive || !onsenPool || onsenGrab || !space || space.full) return;
+  const backOk = fxBursts.some(b => b.kind === 'onsen_back' && b.slot === onsenPool.backSlot && liveLayers.has(b.slot));
+  const frontOk = fxBursts.some(b => b.kind === 'onsen_front' && b.slot === onsenPool.frontSlot && liveLayers.has(b.slot));
+  if (!backOk || !frontOk) renderOnsenBurst(onsenPool);
+}
+
+function moveOnsenPoolTo(pool, cx, y, scr = pool.scr) {
+  const targetScr = normScr(scr);
+  const sc = screenOf(targetScr);
+  const w = pool.w;
+  const nx = clamp(cx, w * 0.5 + 8, Math.max(w * 0.5 + 8, sc.w - w * 0.5 - 8));
+  const ny = clamp(y, barBottom(sc) + pool.backRimH + 14, floorY(sc));
+  pool.scr = targetScr;
+  pool.cx = nx; pool.y = ny;
+  pool.l = nx - w * 0.5; pool.r = nx + w * 0.5;
+  pool.innerL = nx - pool.innerHalf; pool.innerR = nx + pool.innerHalf;
+  for (const b of fxBursts) {
+    if (b.kind !== 'onsen_back' && b.kind !== 'onsen_front') continue;
+    const anchorY = (b.h - pool.baseOff) / b.h;
+    b.scr = targetScr;
+    b.x = clamp(nx - b.w / 2, 0, Math.max(0, sc.w - b.w));
+    b.y = clamp(ny - b.h * anchorY, 0, Math.max(0, sc.h - b.h));
+    if (b.kind === 'onsen_back') setLayer(b.slot, { x: b.x, y: b.y }, targetScr);
+  }
+  fxNextDraw = 0;
+  stepFx();
+}
+
+function onsenMouseEvent(e) {
+  if (!onsenActive || !onsenPool) return;
+  if (e.type === 'wheel') {
+    playSfx('splash', 0.16);
+    spawnFx('steam', e.x, onsenPool.y - onsenPool.waterH, { scr: onsenPool.scr });
+    return;
+  }
+  if (e.type === 'cancel') {
+    onsenGrab = null;
+    fxNextDraw = 0;
+    stepFx();
+    ensureOnsenZ();
+    return;
+  }
+  if (e.type === 'down' && e.button === 0) {
+    const riders = pets
+      .filter(p => p.inOnsen && !p.removed && !p.grab && sameScr(p, onsenPool))
+      .map(p => ({ p, dx: p.x - onsenPool.cx }));
+    onsenGrab = { startX: e.x, startY: e.y, curX: e.x, curY: e.y, offX: onsenPool.cx - e.x, offY: onsenPool.y - e.y, dragged: false, riders };
+    return;
+  }
+  if (e.type === 'move' && onsenGrab) {
+    if (e.over && screensById.has(e.over.screen) && on('multiscreen')) {
+      const targetScr = normScr(e.over.screen);
+      if (!screenOf(targetScr).full && targetScr !== onsenPool.scr) {
+        onsenPool.scr = targetScr;
+        e = { ...e, x: e.over.x, y: e.over.y };
+      }
+    }
+    const g = onsenGrab;
+    g.curX = e.x; g.curY = e.y;
+    if (!g.dragged && Math.hypot(e.x - g.startX, e.y - g.startY) <= 5) return;
+    g.dragged = true;
+    const sc = screenOf(onsenPool.scr);
+    for (const { p, dx } of g.riders) {
+      p.scr = onsenPool.scr;
+      p.x = clamp(e.x + g.offX + dx, Math.max(12, onsenPool.innerL + 8), Math.min(sc.w - 12, onsenPool.innerR - 8));
+      p.y = onsenBatherY(onsenPool, p);
+    }
+    moveOnsenPoolTo(onsenPool, e.x + g.offX, e.y + g.offY, onsenPool.scr);
+    for (const { p, dx } of g.riders) {
+      p.x = clamp(onsenPool.cx + dx, onsenPool.innerL + 8, onsenPool.innerR - 8);
+      p.y = onsenBatherY(onsenPool, p);
+      p.draw();
+      if (p.talk && p.talk.until > now) p.updateTalk();
+    }
+    if (!sc.full && onsenPool.at === 'dock') pokeDockAt(onsenPool.scr, onsenPool.cx, 0, 2);
+    return;
+  }
+  if (e.type === 'up' && (e.button ?? 0) === 0 && onsenGrab) {
+    const g = onsenGrab;
+    onsenGrab = null;
+    if (!g.dragged) {
+      fxNextDraw = 0; stepFx();
+      playSfx('splash', 0.20);
+      spawnFx('splash', e.x, onsenPool.y - onsenPool.waterH, { dir: any([-1, 1]), scr: onsenPool.scr });
+      const bather = pets.find(p => p.inOnsen && sameScr(p, onsenPool));
+      if (bather) {
+        bather.squash(1.06, 0.94, true);
+        bather.say(pickLine('onsen_tap', [L('哗啦～水温刚刚好 ♨', 'Splash~ water feels just right ♨'), L('别泼水啦，舒服眯眼～', 'Easy on the splash~ cozy ♨')]), 1.6, 'happy');
+      }
+      return;
+    }
+    const sc = screenOf(onsenPool.scr);
+    const scBoxes = sc === space ? spaceBoxes : layoutBoxes(sc);
+    const dockBox = sc.dock?.pos === 0 ? scBoxes.dockBox : null;
+    const segs = spots(sc, onsenPool.minK);
+    let snapAt = 'floor', snapId = undefined, snapY = floorY(sc), snapCx = onsenPool.cx;
+    const nearWin = segs.find(q => q.at === 'win' && inside(q, snapCx, 28) && Math.abs(q.y - onsenPool.y) <= 68);
+    if (nearWin) {
+      snapAt = 'win'; snapId = nearWin.id; snapY = nearWin.y;
+      snapCx = clamp(snapCx, Math.max(8, nearWin.l + onsenPool.w * 0.3), Math.min(sc.w - 8, nearWin.r - onsenPool.w * 0.3));
+    } else if (dockBox && snapCx > dockBox.l - onsenPool.w * 0.35 && snapCx < dockBox.r + onsenPool.w * 0.35
+        && (Math.abs(dockBox.t - onsenPool.y) <= 84 || onsenPool.y >= dockBox.t - 24)) {
+      const ds = segs.find(q => q.at === 'dock');
+      if (ds) {
+        snapAt = 'dock'; snapId = ds.id; snapY = ds.y;
+        const lo = dockBox.l + onsenPool.w * 0.5 + 4, hi = dockBox.r - onsenPool.w * 0.5 - 4;
+        snapCx = lo <= hi ? clamp(snapCx, lo, hi) : (dockBox.l + dockBox.r) * 0.5;
+      }
+    } else if (dockBox && onsenPool.l < dockBox.r + 10 && onsenPool.r > dockBox.l - 10) {
+      const toLeft = Math.abs(snapCx - dockBox.l) <= Math.abs(snapCx - dockBox.r);
+      snapCx = toLeft
+        ? clamp(dockBox.l - onsenPool.w * 0.5 - 16, onsenPool.w * 0.5 + 12, Math.max(onsenPool.w * 0.5 + 12, dockBox.l - onsenPool.w * 0.5 - 16))
+        : clamp(dockBox.r + onsenPool.w * 0.5 + 16, Math.min(sc.w - onsenPool.w * 0.5 - 12, dockBox.r + onsenPool.w * 0.5 + 16), sc.w - onsenPool.w * 0.5 - 12);
+    }
+    onsenPool.at = snapAt; onsenPool.id = snapId;
+    syncOnsenWinAnchor(onsenPool);
+    moveOnsenPoolTo(onsenPool, snapCx, snapY, onsenPool.scr);
+    for (const { p, dx } of g.riders) {
+      p.scr = onsenPool.scr; p.at = snapAt; p.id = snapId;
+      p.x = clamp(onsenPool.cx + dx, onsenPool.innerL + 8, onsenPool.innerR - 8);
+      p.y = onsenBatherY(onsenPool, p);
+      p.places = spots(sc, p.fullK);
+      p.draw();
+      if (p.talk && p.talk.until > now) p.updateTalk();
+    }
+    if (snapAt === 'dock') pokeDockAt(onsenPool.scr, onsenPool.cx, 0, 7);
+    playSfx('splash', 0.20);
+    spawnFx('splash', onsenPool.cx, onsenPool.y - onsenPool.waterH, { dir: 1, scr: onsenPool.scr });
+    ensureOnsenZ();
+    redirectOnsenEntering();
+    savedOnsenPos = { scr: onsenPool.scr, at: snapAt, rx: +(onsenPool.cx / sc.w).toFixed(4) };
+    desk.storage.set('onsenPos', savedOnsenPos);
+  }
+}
+
+function syncOnsenLayout() {
+  if (!onsenActive || onsenGrab || !space || space.full) return;
+  const targetScr = normScr(onsenPool?.scr || pets[0]?.scr || '');
+  const sc = screenOf(targetScr);
+  if (!sc || sc.full) return;
+  // 若木桶停靠在窗口顶上：窗口移动时顺滑跟着平移，窗口关闭/最小化时迁回地面/Dock
+  if (onsenPool && onsenPool.at === 'win') {
+    const win = sc.windows?.find(w => w.id === onsenPool.id);
+    if (win) {
+      const anchor = onsenPool.winAnchor?.id === win.id ? onsenPool.winAnchor : win;
+      const dx = win.x - anchor.x, dy = win.y - anchor.y;
+      if (Math.hypot(dx, dy) > 0.5) {
+        onsenPool.winAnchor = { id: win.id, x: win.x, y: win.y };
+        const bathers = pets.filter(p => p.inOnsen && !p.removed && !p.grab && sameScr(p, onsenPool));
+        const offsets = bathers.map(p => ({ p, dx: p.x - onsenPool.cx }));
+        moveOnsenPoolTo(onsenPool, onsenPool.cx + dx, win.y, onsenPool.scr);
+        for (const { p, dx: off } of offsets) {
+          p.x = clamp(onsenPool.cx + off, onsenPool.innerL + 8, onsenPool.innerR - 8);
+          p.y = onsenBatherY(onsenPool, p);
+          p.draw();
+          if (p.talk && p.talk.until > now) p.updateTalk();
+        }
+      }
+      ensureOnsenLayers();
+      return;
+    }
+  }
+  const scBoxes = sc === space ? spaceBoxes : layoutBoxes(sc);
+  const dockBox = sc.dock?.pos === 0 ? scBoxes.dockBox : null;
+  const overlapsDock = dockBox && onsenPool && onsenPool.at === 'floor'
+    && onsenPool.l < dockBox.r + 8 && onsenPool.r > dockBox.l - 8;
+  const dockShifted = onsenPool && onsenPool.at === 'dock' && (!dockBox || Math.abs(onsenPool.y - dockBox.t) > 2);
+  const winMissing = onsenPool && onsenPool.at === 'win' && !sc.windows?.some(w => w.id === onsenPool.id);
+  if (!onsenPool || overlapsDock || dockShifted || winMissing) {
+    const next = resolveOnsenPool(targetScr, true);
+    if (!next) return;
+    onsenPool = next;
+    renderOnsenBurst(onsenPool);
+    const active = pets.filter(p => !p.removed && !p.grab && sameScr(p, onsenPool));
+    active.forEach(p => { p.inOnsen = false; p.onsenEntering = true; });
+    redirectOnsenEntering();
+  }
+  ensureOnsenLayers();
+}
+
+function stopOnsenMode(completed = false) {
+  if (!onsenActive) return;
+  const prevPool = onsenPool;
+  onsenActive = false;
+  onsenEndsAt = 0;
+  onsenGrab = null;
+  onsenPool = null;
+  clearInterval(onsenTimer);
+  onsenTimer = 0;
+  clearOnsenBursts();
+  for (const p of pets) {
+    const wasIn = p.inOnsen;
+    p.inOnsen = false;
+    p.onsenEntering = false;
+    if (wasIn && prevPool && sameScr(p, prevPool)) {
+      p.y = prevPool.y;
+      p.at = prevPool.at;
+      p.id = prevPool.id;
+    }
+    if (completed && wasIn && !p.removed && p.mode === 'rest' && !p.stackRider) {
+      p.play(['shake'], ['glad', 1.2], ['idle', 1]);
+      withScreen(p.scr, () => spawnFx('splash', p.x, p.y - p.headH * 0.4, { dir: p.face, scr: p.scr }));
+    }
+    p.next = 0;
+  }
+  if (completed) {
+    playSfx('chime', 0.28);
+    playSfx('splash', 0.22);
+    pets[0]?.say(L('泡完温泉神清气爽，记得喝水哦～', 'Refreshed from the hot spring! Hydrate~'), 2.6, 'happy');
+  }
+  updateIslandActivity();
+  panel();
+}
+
+function startOnsenMode() {
+  if (!space || space.full) return;
+  formation = null;
+  const targetScr = normScr(picked?.scr || pets[0]?.scr || '');
+  const crew = pets.filter(p => !p.removed && !p.grab && p.mode !== 'held' && sameScr(p, { scr: targetScr }));
+  const pool = resolveOnsenPool(targetScr, false, Math.max(1, crew.length));
+  if (!pool) return;
+  onsenActive = true;
+  onsenEndsAt = time() + 180;
+  onsenPool = pool;
+  withScreen(pool.scr, () => {
+    renderOnsenBurst(pool);
+    const segs = spots(space, baseSize(0));
+    const targetSpot = segs.find(q => q.at === pool.at && q.id === pool.id && inside(q, pool.cx, 12))
+      ?? { at: pool.at, id: pool.id, l: pool.innerL, r: pool.innerR, y: pool.y, k: baseSize(0) };
+    // 先把同屏原有叠罗汉温和解绑，全员一起泡汤
+    for (const p of crew) {
+      if (p.stackHost || p.stackRider) {
+        p.detachHost();
+        if (p.stackRider) {
+          for (let up = p.stackRider; up; up = up.stackRider) {
+            up.stackHost = null;
+            up.manualStack = false;
+            up.stackStayUntil = 0;
+          }
+          p.stackRider = null;
+        }
+        Object.assign(p, {
+          mode: 'rest', act: 'idle', at: targetSpot.at, id: targetSpot.id,
+          y: Math.min(p.y, floorY(space)), k: p.fullK, trip: null, then: null,
+        });
+      }
+      p.inOnsen = false;
+      p.onsenEntering = true;
+    }
+    redirectOnsenEntering();
+    playSfx('splash', 0.24);
+    pets[0]?.say(
+      pool.at === 'dock'
+        ? L('在 Dock 上支起桧木汤盆咯 ♨', 'Hinoki tub open on the Dock ♨')
+        : L('水豚温泉开汤咯～放轻松 ♨', 'Hot-spring bath time~ relax ♨'),
+      2.6,
+      'happy'
+    );
+  });
+  clearInterval(onsenTimer);
+  onsenTimer = setInterval(() => {
+    if (!onsenActive) return;
+    if (time() >= onsenEndsAt) stopOnsenMode(true);
+    else updateIslandActivity();
+  }, 15000);
+  updateIslandActivity();
+  panel();
+}
+
+function toggleOnsenMode() {
+  if (onsenActive) stopOnsenMode(false);
+  else startOnsenMode();
+}
+
+function finishJuggleChallenge(reason = 'drop') {
+  if (!challengeActive) return;
+  const score = challengeCombo;
+  challengeActive = false;
+  challengeToy = null;
+  clearTimeout(challengeClearTimer);
+  if (score > 0 && reason === 'drop') {
+    const isNew = score > bestJuggle;
+    if (isNew) {
+      bestJuggle = score;
+      desk.storage.set('bestJuggle', bestJuggle);
+      playSfx('chime', 0.30);
+    }
+    pets[0]?.say(
+      isNew
+        ? L(`颠球新纪录 x${score}！太强啦 ★`, `New juggle record x${score}! ★`)
+        : L(`本局颠球 ${score} 连击（最高 ${bestJuggle}）`, `Juggle ended: x${score} (best ${bestJuggle})`),
+      2.8,
+      isNew ? 'happy' : 'orange'
+    );
+  }
+  challengeClearTimer = setTimeout(() => {
+    challengeClearTimer = 0;
+    if (!challengeActive) updateIslandActivity();
+  }, 2800);
+  panel();
+}
+
+function recordChallengeHit(o, byUser = false) {
+  if (!challengeActive || o !== challengeToy) return;
+  challengeCombo++;
+  const isNew = challengeCombo > bestJuggle;
+  if (isNew && challengeCombo === bestJuggle + 1) {
+    bestJuggle = challengeCombo;
+    desk.storage.set('bestJuggle', bestJuggle);
+    playSfx('chime', 0.28);
+  } else {
+    playSfx(byUser ? 'pop' : 'boop', 0.24);
+  }
+  updateIslandActivity();
+}
+
+function startJuggleChallenge() {
+  if (!space || space.full) return;
+  clearTimeout(challengeClearTimer);
+  challengeClearTimer = 0;
+  challengeActive = true;
+  challengeCombo = 0;
+  const targetScr = pets[0]?.scr || '';
+  const sc = screenOf(targetScr);
+  const sx = pets[0] ? clamp(pets[0].x, 90, sc.w - 90) : sc.w * 0.5;
+  const sy = barBottom(sc) + 52;
+  const o = spawnOrange(sx, sy, rand(-110, 110), -160, false, targetScr);
+  if (o) {
+    o.golden = true;
+    o.challenge = true;
+    o.born = time();
+    challengeToy = o;
+    assignOranges(true);
+    playSfx('pop', 0.26);
+    pets[0]?.say(L('颠球挑战开始！点橘子或让我顶球～', 'Juggle Challenge! Click or let me volley!'), 2.5, 'orange');
+  } else {
+    challengeActive = false;
+  }
+  updateIslandActivity();
+  panel();
+}
+
+function gatherPets() {
+  if (!space || space.full) return;
+  if (onsenActive) stopOnsenMode(false);
+  const targetScr = normScr(picked?.scr || '');
+  const sc = screenOf(targetScr);
+  withScreen(targetScr, () => {
+    const flList = spots(sc, baseSize(0)).filter(q => q.at === 'floor' || q.at === 'dock');
+    const center = flList.sort((a, b) => (b.r - b.l) - (a.r - a.l))[0];
+    const barList = spots(sc, baseSize(0)).filter(q => q.at === 'bar');
+    const dest = center ?? barList[0];
+    if (!dest) return;
+    const mid = (dest.l + dest.r) * 0.5;
+    pets.forEach((p, idx) => {
+      if (p.removed || p.grab) return;
+      p.scr = targetScr;
+      p.detachHost();
+      p.scatterRiders();
+      p.userMoved = false;
+      p.places = spots(sc, p.fullK);
+      const off = (idx - (pets.length - 1) * 0.5) * Math.min(86, p.half * 1.55);
+      const tx = clamp(mid + off, dest.l, dest.r);
+      if (p.mode === 'gone') p.settle();
+      else p.go(dest, tx, true);
+      p.next = 0;
+    });
+    playSfx('chirp', 0.24);
+    pets[0]?.say(L('收到！全部集合到这里～', 'Coming! Whole crew gathered here~'), 2.0, 'happy');
+  });
+  wake();
+}
+
+// ---------- 音乐频谱踩点律动 & 实时歌词哼唱（API 12） ----------
+function stopSpectrum() {
+  if (specUnsub) {
+    try { specUnsub(); } catch {}
+    specUnsub = null;
+  }
+}
+function syncSpectrum() {
+  const want = !!curMedia?.playing && on('creative') && on('music_dance')
+    && layerVisible && space && !space.full && !space.saver && !space.idle
+    && typeof desk.media?.onSpectrum === 'function';
+  if (!want) {
+    stopSpectrum();
+    return;
+  }
+  if (specUnsub) return;
+  try {
+    specUnsub = desk.media.onSpectrum({ bands: 16, fps: 20 }, frame => {
+      if (!frame || frame.silent) {
+        if (frame?.silent) stopSpectrum();
+        return;
+      }
+      if (!on('creative') || !on('music_dance') || !layerVisible || !space || space.full || space.saver || space.idle) {
+        stopSpectrum();
+        return;
+      }
+      const bass = Number(frame.bass) || 0;
+      const mid = Number(frame.mid) || 0;
+      const high = Number(frame.high) || 0;
+      specAvgBass = specAvgBass * 0.90 + bass * 0.10;
+      const t = time();
+      if (bass > specAvgBass + 0.13 && bass > 0.22 && t - specLastBeatAt >= 0.24) {
+        specLastBeatAt = t;
+        now = t;
+        for (let i = 0; i < pets.length; i++) {
+          const p = pets[i];
+          if (p.removed || p.grab || p.mode === 'gone' || p.mode === 'fall' || p.mode === 'held' || p.act === 'sleep') continue;
+          const energy = pets.length === 1 ? bass : (i % 3 === 0 ? bass : i % 3 === 1 ? mid : high);
+          const amp = clamp(0.05 + energy * 0.06, 0.05, 0.11);
+          p.squash(1 + amp, 1 - amp, true);
+          p.next = 0;
+        }
+        loop();
+      }
+    });
+  } catch {
+    specUnsub = null;
+  }
+}
+
+function initApi12Features() {
+  // 1. 图层可见性（熄屏/全屏/游戏优先/遮挡自动暂停频谱与低频采样）
+  try {
+    if (typeof desk.layer?.onVisibility === 'function') {
+      desk.layer.onVisibility(st => {
+        if (!st) return;
+        if (st.name === pets[0]?.name || st.name === 'capybara' || st.name === 'pet0') {
+          layerVisible = !!st.visible;
+          syncSpectrum();
+        }
+      });
+    }
+  } catch {}
+
+  // 2. 全局快捷键命令注册
+  try {
+    if (typeof desk.commands?.register === 'function') {
+      desk.commands.register('throw', { title: L('扔一颗橘子', 'Toss an orange') }, () => {
+        now = time();
+        const o = spawnOrange();
+        if (o) { assignOranges(true); playSfx('pop', 0.24); }
+        wake();
+      });
+      desk.commands.register('gather', { title: L('召集卡皮巴拉到身边', 'Summon capybaras here') }, () => {
+        now = time();
+        gatherPets();
+      });
+      desk.commands.register('juggle', { title: L('开启橘子颠球挑战', 'Start orange juggle challenge') }, () => {
+        now = time();
+        startJuggleChallenge();
+      });
+      desk.commands.register('onsen', { title: L('开启水豚温泉泡汤', 'Start capybara hot-spring bath') }, () => {
+        now = time();
+        toggleOnsenMode();
+      });
+    }
+  } catch {}
+
+  // 3. Dock 图标交互（点击图标时同屏空闲水豚欢呼小跳，悬停图标时眼神跟随）
+  try {
+    desk.on('dock.itemClicked', ({ id } = {}) => {
+      if (!on('creative') || !space || space.full || space.saver || space.idle) return;
+      now = time();
+      for (const sc of screenList.length ? screenList : [space]) {
+        const it = sc.dock?.items?.find(x => x.id === id);
+        if (!it) continue;
+        const scr = normScr(sc.id);
+        const near = pets
+          .filter(p => sameScr(p, { scr }) && !p.removed && p.mode === 'rest' && !p.grab && !p.stackRider && p.act !== 'sleep')
+          .sort((a, b) => Math.abs(a.x - (it.x + it.w * 0.5)) - Math.abs(b.x - (it.x + it.w * 0.5)))[0];
+        if (near && Math.abs(near.x - (it.x + it.w * 0.5)) < 420) {
+          near.face = it.x + it.w * 0.5 >= near.x ? 1 : -1;
+          near.squash(1.1, 0.9);
+          near.play(['glad', 0.85], ['idle', 1]);
+          withScreen(scr, () => spawnFx('crown_pop', near.x, near.y - near.headH, { scr }));
+          near.next = 0;
+          loop();
+        }
+        break;
+      }
+    });
+    desk.on('dock.itemHovered', ({ id } = {}) => {
+      if (!on('creative') || !space || space.full || space.saver || space.idle) return;
+      const t = time();
+      if (t - lastBarItemPokeAt < 0.08) return;
+      lastBarItemPokeAt = t;
+      for (const sc of screenList.length ? screenList : [space]) {
+        const it = sc.dock?.items?.find(x => x.id === id);
+        if (!it) continue;
+        const scr = normScr(sc.id);
+        const cx = it.x + it.w * 0.5, cy = it.y + it.h * 0.5;
+        for (const p of pets) {
+          if (sameScr(p, { scr }) && p.at === 'dock' && p.mode === 'rest' && !p.grab && Math.abs(p.x - cx) < 260) {
+            p.mouse = { x: cx, y: cy };
+          }
+        }
+        break;
+      }
+    });
+  } catch {}
+
+  // 4. 电脑电源与会话唤醒迎客（零额外权限）
+  const greetUnlock = () => {
+    if (!on('creative') || !space || space.full || space.saver) return;
+    now = time();
+    let greeted = false;
+    for (const p of pets) {
+      if (p.removed || p.grab || p.stackHost || p.stackRider || p.mode !== 'rest') continue;
+      p.play(['lie', undefined, true], ['shake'], ['glad', 1.1], ['idle', 1]);
+      p.next = 0;
+      if (!greeted) {
+        greeted = true;
+        p.say(pickLine('unlock_greet', [L('欢迎回来！继续稳稳陪你～', 'Welcome back! Staying chill with you~'), L('伸个懒腰，一起加油！', 'Big stretch! Ready when you are!')]), 2.4, 'happy');
+        playSfx('chirp', 0.22);
+      }
+    }
+    loop();
+  };
+  try { desk.on('system.unlock', greetUnlock); } catch {}
+  try { desk.on('system.resume', greetUnlock); } catch {}
+  try {
+    desk.on('power', async () => {
+      if (typeof desk.system?.power !== 'function' || !on('creative') || !space || space.full) return;
+      try {
+        const info = await desk.system.power();
+        const prev = lastPowerInfo;
+        lastPowerInfo = info;
+        if (!prev || !info?.battery) return;
+        now = time();
+        if (!prev.battery?.charging && info.battery.charging) {
+          for (const p of pets) {
+            if (p.removed || p.grab) continue;
+            p.squash(1.12, 0.88);
+            withScreen(p.scr, () => spawnFx('bolt', p.x, p.y - p.headH * 0.8, { scr: p.scr }));
+            p.next = 0;
+          }
+          playSfx('chirp', 0.26);
+          pets[0]?.say(L('充上电啦，元气满满 ⚡', 'Plugged in! Fully charged vibes ⚡'), 2.4, 'happy');
+          loop();
+        } else if (!info.battery.charging && Number(info.battery.percent) <= 20 && (!prev.battery || prev.battery.percent > 20)) {
+          pets[0]?.say(L('电量有点低啦，插电歇会儿吧～', 'Battery running low—time to plug in~'), 2.6, 'sleep');
+          loop();
+        }
+      } catch {}
+    });
+  } catch {}
+
+  // 5. 低频 CPU / 内存状态陪伴（每 25 秒采样一次，仅活跃可见时执行）
+  sysStatsTimer = setInterval(async () => {
+    if (!on('creative') || !layerVisible || !space || space.full || space.saver || space.idle) return;
+    if (typeof desk.system?.stats !== 'function') return;
+    const t = time();
+    if (t - lastStatsSampleAt < 20) return;
+    lastStatsSampleAt = t;
+    try {
+      const st = await desk.system.stats();
+      if (!st) return;
+      now = time();
+      if (Number(st.cpu) >= 78 && now - lastCpuSayAt >= 90) {
+        lastCpuSayAt = now;
+        for (const p of pets) {
+          if (p.removed || p.onWall) continue;
+          withScreen(p.scr, () => spawnFx('steam', p.x, p.y - p.headH * 0.92, { scr: p.scr }));
+          p.next = 0;
+        }
+        pets[0]?.say(L(`CPU ${Math.round(st.cpu)}% 热乎乎的，正好泡温泉～`, `CPU at ${Math.round(st.cpu)}%—toasty hot spring!`), 2.6, 'chill');
+        loop();
+      } else if (Number(st.mem) >= 88 && now - lastMemSayAt >= 120) {
+        lastMemSayAt = now;
+        pets[0]?.say(L(`内存 ${Math.round(st.mem)}% 有点挤，我抱紧点～`, `RAM at ${Math.round(st.mem)}%, squeezing in~`), 2.4, 'oops');
+        loop();
+      }
+    } catch {}
+  }, 25000);
+
+  // 6. API 12 媒体进度与实时歌词哼唱
+  try {
+    if (typeof desk.media?.onProgress === 'function') {
+      desk.media.onProgress(m => {
+        const prevTitle = curMedia?.title;
+        curMedia = m ? { ...m } : null;
+        syncSpectrum();
+        if (!m || !m.playing || !on('creative') || !on('music_dance') || !layerVisible || !space || space.full || space.saver || space.idle) return;
+        now = time();
+        if (m.title && m.title !== prevTitle && now - lastLyricSayAt >= 12) {
+          lastLyricSayAt = now;
+          const singer = pets.find(p => !p.removed && p.mode === 'rest' && p.act !== 'sleep');
+          if (singer) {
+            const snippet = m.title.length > 16 ? m.title.slice(0, 15) + '…' : m.title;
+            singer.say(L(`♪ 在听《${snippet}》`, `♪ Playing "${snippet}"`), 2.3, 'happy', true);
+          }
+        } else if (m.lyric && now - lastLyricSayAt >= 28) {
+          lastLyricSayAt = now;
+          const singer = pets.find(p => !p.removed && p.mode === 'rest' && p.act !== 'sleep');
+          if (singer) {
+            const lyr = String(m.lyric).trim();
+            if (lyr) {
+              const snippet = lyr.length > 16 ? lyr.slice(0, 15) + '…' : lyr;
+              singer.say(`♪ 「${snippet}」`, 2.2, 'happy', true);
+            }
+          }
+        }
+      });
+    }
+    if (typeof desk.media?.on === 'function') {
+      desk.media.on(m => {
+        if (!m) return;
+        curMedia = { ...(curMedia || {}), title: m.title, artist: m.artist, playing: m.playing };
+        syncSpectrum();
+      });
+    }
+  } catch {}
+
+  // 7. 卸载清理
+  try {
+    desk.on('unload', () => {
+      stopSpectrum();
+      clearInterval(sysStatsTimer);
+      clearInterval(onsenTimer);
+      clearTimeout(challengeClearTimer);
+      try { desk.island?.(null); } catch {}
+    });
+  } catch {}
+}
 const canPeer = typeof desk.send === 'function';
 let paperPlaneOnline = false, paperPlaneSeenAt = 0, planeDropTipAt = 0, planeLandTipAt = 0, planeBonkTipAt = 0;
 let planeGustTipAt = 0, planeRingTipAt = 0, planeBallReturnAt = 0;
@@ -1931,7 +3415,7 @@ function syncPlaneAlive() {
 // 只迁移宿主会接受的旧值，否则本地设置会被宿主拒绝的值覆盖。
 {
   const saved = desk.storage.get('quick', {}) ?? {};
-  const allowed = { floor_top: ['0', '1'], dodge: ['0', '1'], pin: PIN_ZONES,
+  const allowed = { floor_top: ['0', '1'], dodge: ['0', '1'], sfx: ['0', '1'], music_dance: ['0', '1'], multiscreen: ['0', '1'], pin: PIN_ZONES,
     physics: Object.keys(PHYS), fx: FX_MODES, hat: HAT_MODES, fps: ['auto', '60', '30'] };
   for (const [k, choices] of Object.entries(allowed)) {
     const value = String(saved[k]);
@@ -1946,12 +3430,13 @@ if (pinZone() !== 'free' && lastPinChoice !== pinZone()) rememberPin(pinZone());
 // ---------- 同伴救援：逐帧复用预测结果，最后一小段沿用上次的落点 ----------
 const catchPrediction = {};
 function predictFallX(falling, targetY, out = catchPrediction) {
+  const sc = screenOf(falling.scr) || space;
   const dy = targetY - falling.y;
-  if (!space || falling.mode !== 'fall' || falling.removed || falling.v <= -380 || dy < 68) return null;
+  if (!sc || falling.mode !== 'fall' || falling.removed || falling.v <= -380 || dy < 68) return null;
   const P = phys(), v = falling.v;
   const t = (Math.sqrt(v * v + 2 * P.g * dy) - v) / P.g;
   if (t < 0.08 || t > 1.45) return null;
-  const left = falling.half, right = space.w - left;
+  const left = falling.half, right = sc.w - left;
   const x = falling.x + falling.vx * t;
   out.x = x < left ? left + (left - x) * P.wallR : x > right ? right - (x - right) * P.wallR : x;
   out.t = t;
@@ -1964,7 +3449,8 @@ function towerTop(base) {
 }
 
 function catchBase(c) {
-  return !c.removed && !c.grab && !c.stackHost && (c.mode === 'rest' || c.mode === 'walk')
+  return !c.removed && !c.grab && !c.stackHost && !(c.inOnsen && onsenActive) && !(c.onsenEntering && onsenActive)
+    && (c.mode === 'rest' || c.mode === 'walk')
     && flatSurface(c.at) && c.act !== 'sleep' && now - c.lastHitBy >= 0.45;
 }
 
@@ -1973,7 +3459,8 @@ function needsCatch(p) {
 }
 
 function readyToCatch(c) {
-  return catchBase(c) && !c.userMoved && c.act !== 'eat' && !inFormation(c) && !c.lureToy
+  return catchBase(c) && !c.userMoved && !(c.inOnsen && onsenActive) && !(c.onsenEntering && onsenActive)
+    && c.act !== 'eat' && !inFormation(c) && !c.lureToy
     && !c.followTarget && !c.rollUntil && towerTop(c).stackDepth() < 4;
 }
 
@@ -1990,7 +3477,7 @@ function updateCatchers() {
   let hasFall = false;
   for (let i = 0; i < pets.length; i++) {
     const p = pets[i], target = p.catchTarget;
-    if (target && (!enabled || !needsCatch(target) || !readyToCatch(p) || !p.here)) stopCatching(p);
+    if (target && (!enabled || !sameScr(p, target) || !needsCatch(target) || !readyToCatch(p) || !withScreen(p.scr, () => p.here))) stopCatching(p);
     if (needsCatch(p)) hasFall = true;
   }
   if (!enabled || !hasFall) return;
@@ -2000,8 +3487,8 @@ function updateCatchers() {
     let c = null, goalX = 0, best = Infinity;
     for (let j = 0; j < pets.length; j++) {
       const p = pets[j], bound = p.catchTarget === falling;
-      if (p === falling || (!bound && (p.catchTarget || !readyToCatch(p)))) continue;
-      const q = p.here;
+      if (p === falling || !sameScr(p, falling) || (!bound && (p.catchTarget || !readyToCatch(p)))) continue;
+      const q = withScreen(p.scr, () => p.here);
       if (!q) continue;
       const top = towerTop(p);
       const seatY = top.y - (SEATS[top.act] ?? SEATS.sitting)[0] * top.k;
@@ -2042,13 +3529,13 @@ function updateCatchers() {
   }
 }
 
-// ---------- 暖系情绪对话气泡（5 档情绪主题、指向小尾巴、微徽标、移动期间零重绘） ----------
+// ---------- 暖系情绪对话气泡（5 档情绪主题、精确头顶锚定、4px 高精度小尾巴、多气泡避让与渐变外观） ----------
 const TALK_THEMES = {
-  chill:  { border: '#C69C72', shadow: '#5C4028', bg: '#FFF9F0', hi: '#FFFFFF', fg: '#4A3222', badge: '#D4A06A' },
-  happy:  { border: '#E58F83', shadow: '#6E3832', bg: '#FFF5F3', hi: '#FFFFFF', fg: '#572B27', badge: '#FF6B8B' },
-  orange: { border: '#E59638', shadow: '#6B4214', bg: '#FFF8EC', hi: '#FFFFFF', fg: '#593610', badge: '#FF9F1C' },
-  oops:   { border: '#DC7659', shadow: '#682E1E', bg: '#FFF5EE', hi: '#FFFFFF', fg: '#5C281B', badge: '#FF5A36' },
-  sleep:  { border: '#8EA3C2', shadow: '#36455C', bg: '#F4F7FC', hi: '#FFFFFF', fg: '#334359', badge: '#7B9ACC' },
+  chill:  { border: '#C69C72', shadow: '#2B1B0E38', bg: '#FFF6E8', hiBg: '#FFFDF8', hi: '#FFFFFFCC', fg: '#4A3222', badge: '#D4A06A' },
+  happy:  { border: '#E58F83', shadow: '#3D1D1A38', bg: '#FFECE8', hiBg: '#FFF9F7', hi: '#FFFFFFCC', fg: '#572B27', badge: '#FF6B8B' },
+  orange: { border: '#E59638', shadow: '#3B220B38', bg: '#FFF0D6', hiBg: '#FFFBF2', hi: '#FFFFFFCC', fg: '#593610', badge: '#FF9F1C' },
+  oops:   { border: '#DC7659', shadow: '#3A19103A', bg: '#FFEBE2', hiBg: '#FFF8F4', hi: '#FFFFFFCC', fg: '#5C281B', badge: '#FF5A36' },
+  sleep:  { border: '#8EA3C2', shadow: '#1D293A38', bg: '#E7EFFA', hiBg: '#F8FBFF', hi: '#FFFFFFCC', fg: '#334359', badge: '#7B9ACC' },
 };
 function inferMood(text, mood) {
   if (mood && Object.prototype.hasOwnProperty.call(TALK_THEMES, mood)) return mood;
@@ -2075,10 +3562,12 @@ function measureTalkW(str) {
 
 class Pet {
   constructor(i) {
-    this.i = i; this.name = `pet${i}`;
+    // v0.3.1 宿主右键按插件 ID 查找命中图层，首只水豚命名为 desk.id 以兼容 v0.3.1 及后续版本
+    this.i = i; this.name = i === 0 ? (desk.id || 'capybara') : `pet${i}`;
     Object.assign(this, {
-      x: 0, y: 0, k: baseSize(i), scaleMul: 1, face: any([-1, 1]), at: null, id: undefined,
+      x: 0, y: 0, scr: '', k: baseSize(i), scaleMul: 1, face: any([-1, 1]), at: null, id: undefined,
       mode: 'gone', act: 'idle', since: now, until: 0, plan: [], far: 0, places: [],
+      inOnsen: false, onsenEntering: false,
       shown: '', paint: {}, move: {}, lastNear: 0, lastBarTurn: 0, next: 0, talk: null, mouse: null, removed: false, userMoved: false,
       // 物理与创意状态
       vx: 0, v: 0, sx: 1, sy: 1, freezeUntil: 0, bounces: 0, maxImpactV: 0,
@@ -2109,9 +3598,9 @@ class Pet {
     if (this.mode !== 'rest' && this.mode !== 'walk' && this.mode !== 'slide') return;
     for (const p of this.places) if (p.at === this.at && p.id === this.id && inside(p, this.x)) return p;
   }
-  mates(p) { return pets.filter(o => o !== this && o.mode !== 'gone' && o.mode !== 'held' && o.mode !== 'stack' && o.at === p.at && Math.abs(o.y - p.y) < 2); }
+  mates(p) { return pets.filter(o => o !== this && sameScr(this, o) && o.mode !== 'gone' && o.mode !== 'held' && o.mode !== 'stack' && o.at === p.at && Math.abs(o.y - p.y) < 2); }
   matePos(o, p) {
-    if (o === this || o.removed || o.mode === 'gone' || o.mode === 'held' || o.mode === 'stack') return null;
+    if (o === this || !sameScr(this, o) || o.removed || o.mode === 'gone' || o.mode === 'held' || o.mode === 'stack' || (o.inOnsen && onsenActive)) return null;
     if (o.trip && !o.trip.stackTarget && !o.trip.wallTarget && o.trip.p
         && o.trip.p.at === p.at && o.trip.p.id === p.id && Math.abs(o.trip.p.y - p.y) < 3) {
       return o.trip.runAfter ?? o.trip.to.x;
@@ -2175,11 +3664,11 @@ class Pet {
     return bestX;
   }
   separateFromMates(p = this.here) {
-    if (!p || this.mode !== 'rest' || this.stackHost || this.stackRider || this.grab || inFormation(this) || this.lureToy) return false;
+    if (!p || (this.inOnsen && onsenActive) || (this.onsenEntering && onsenActive) || this.mode !== 'rest' || this.stackHost || this.stackRider || this.grab || inFormation(this) || this.lureToy) return false;
     let hit = null;
     for (let i = 0; i < pets.length; i++) {
       const o = pets[i];
-      if (o === this || o.removed || o.mode !== 'rest' || o.stackHost || o.grab || inFormation(o)) continue;
+      if (o === this || !sameScr(this, o) || o.removed || (o.inOnsen && onsenActive) || o.mode !== 'rest' || o.stackHost || o.grab || inFormation(o)) continue;
       if (o.at !== p.at || o.id !== p.id || Math.abs(o.y - p.y) >= 3) continue;
       const ratio = this.pairedNap && o.pairedNap ? 0.72 : 0.86;
       if (Math.abs(o.x - this.x) < (o.half + this.half) * ratio) { hit = o; break; }
@@ -2190,7 +3679,7 @@ class Pet {
     let clearAll = true;
     for (let i = 0; i < pets.length; i++) {
       const m = pets[i];
-      if (m === this || m.removed || m.mode !== 'rest' || m.stackHost || m.grab) continue;
+      if (m === this || !sameScr(this, m) || m.removed || m.mode !== 'rest' || m.stackHost || m.grab) continue;
       if (m.at !== p.at || m.id !== p.id || Math.abs(m.y - p.y) >= 3) continue;
       if (Math.abs(slotX - m.x) < (m.half + this.half) * 0.84) { clearAll = false; break; }
     }
@@ -2238,6 +3727,7 @@ class Pet {
   }
   canHost(expectRider = null, guard = 0) {
     if (guard > 4 || this.removed || !pets.includes(this)) return false;
+    if (this.inOnsen && onsenActive) return false;
     if (!expectRider && this.grab) return false;
     if (this.stackRider && this.stackRider !== expectRider) return false;
     // 端塔或整座空降/滑行时整条链的 at 都可能为空。先沿链验证现有骑手，再检查支撑面。
@@ -2250,7 +3740,8 @@ class Pet {
     return this.mode === 'walk' && this.at !== 'bar' && !!expectRider && this.act === 'walk' && !expectRider.stackRider;
   }
   fitsStack(host) {
-    if (!host || host === this || !host.canHost()) return false;
+    if (!host || host === this || !sameScr(this, host) || !host.canHost()) return false;
+    const sc = screenOf(host.scr) || space;
     const root = host.stackRoot();
     if (root === this || root.grab) return false;
     if (root.at === 'wall' ? root.mode !== 'wallcling' : root.mode !== 'rest') return false;
@@ -2262,16 +3753,16 @@ class Pet {
       let span = (SEATS[host.act] ?? SEATS.sitting)[0] * host.k;
       for (let p = this; p; p = p.stackRider) span += (p.stackRider ? SEATS.sit[0] : CELL.bh + p.extraOranges * 20) * p.fullK;
       const halfMax = Math.max(root.half, (CELL.bw * this.fullK) / 2);
-      return span <= space.w * 0.82 && root.y >= barBottom(space) + halfMax + 8 && root.y <= floorY(space) - halfMax - 8;
+      return span <= sc.w * 0.82 && root.y >= barBottom(sc) + halfMax + 8 && root.y <= floorY(sc) - halfMax - 8;
     }
     if (isBarHangRoot(root)) {
       let botY = host.y;
       for (let p = this, h = host; p; h = p, p = p.stackRider) botY += (h === root ? 92 : 88) * hangScale(p);
-      return botY + 12 <= floorY(space) - 24;
+      return botY + 12 <= floorY(sc) - 24;
     }
     let seatY = host.y - (SEATS[host.act] ?? SEATS.sitting)[0] * host.k;
     for (let p = this; p.stackRider; p = p.stackRider) seatY -= SEATS.sit[0] * p.fullK;
-    return seatY - (CELL.bh + top.extraOranges * 20) * top.fullK >= (root.at === 'bar' ? 4 : barBottom(space) + 8);
+    return seatY - (CELL.bh + top.extraOranges * 20) * top.fullK >= (root.at === 'bar' ? 4 : barBottom(sc) + 8);
   }
   // 由底座一次向上/向内/向下传播。每一层只加一份相邻层的摆幅差，避免累计成 d*(d+1)/2。
   syncStackPos(d = 0, sway = 0, lift = 0) {
@@ -2712,6 +4203,9 @@ class Pet {
     const [name, secs, back, flip] = this.plan.shift();
     if (flip) this.face = -this.face;
     Object.assign(this, { act: name, since: now, back: !!back, until: now + (secs ?? ACTS[name][1] / ACTS[name][2]) });
+    if (this.inOnsen && onsenActive && onsenPool && sameScr(this, onsenPool)) {
+      this.y = onsenBatherY(onsenPool, this);
+    }
     if ((name === 'idle' || name === 'sit') && !this.plan.length && this.here && now - this.lastSepAt > 0.2) {
       if (this.separateFromMates(this.here)) return;
     }
@@ -2739,7 +4233,11 @@ class Pet {
     const win = p.at === 'win' && space.windows.find(w => w.id === p.id);
     this.winAnchor = win ? { id: win.id, x: win.x, y: win.y } : null;
     this.ledge = null;
-    Object.assign(this, { at: p.at, id: p.id, x: clamp(x, p.l, p.r), y: p.y, k: p.k, vx: 0, v: 0, barBroken: false, bounces: 0, maxImpactV: 0 });
+    const nx = clamp(x, p.l, p.r);
+    if (p.at === 'dock' && this.mode === 'fall') {
+      pokeDockAt(this.scr, nx, clamp(this.vx * 0.02, -10, 10), hard ? 14 : 9);
+    }
+    Object.assign(this, { at: p.at, id: p.id, x: nx, y: (this.inOnsen && onsenActive && onsenPool && sameScr(this, onsenPool)) ? onsenBatherY(onsenPool, this) : p.y, k: p.k, vx: 0, v: 0, barBroken: false, bounces: 0, maxImpactV: 0 });
     this.winBroken.clear();
     this.onUserSettled(p.at, hard);
   }
@@ -3156,7 +4654,7 @@ class Pet {
   /** 找一颗离自己最近且优先未被同伴占满的物理橘子 */
   nearestToy() {
     if (!toys.length) return null;
-    return toys.filter(t => !t.grab && (!t.receiver || t.receiver === this)).sort((a, b) => {
+    return toys.filter(t => !t.grab && sameScr(this, t) && (!t.receiver || t.receiver === this)).sort((a, b) => {
       const ca = pets.filter(o => o !== this && o.chaseToy === a && o.mode !== 'gone').length;
       const cb = pets.filter(o => o !== this && o.chaseToy === b && o.mode !== 'gone').length;
       const da = Math.hypot(a.x - this.x, a.y - this.y), db = Math.hypot(b.x - this.x, b.y - this.y);
@@ -3167,12 +4665,15 @@ class Pet {
   /** 追赶屏幕里的物理橘子（支持跨 Dock 跳跃与从顶栏跳下追，不打断正在吃橘子或半空跳跃） */
   chase(toy, allowBar = false, respectPin = false) {
     if (this.catchTarget || this.trip?.backflip) return false;
-    if (toy?.grab || this.grab || this.stackHost || this.stackRider || inFormation(this) || this.lureToy || this.trip?.stackTarget) return false;
+    if (toy?.grab || !sameScr(this, toy) || this.grab || this.stackHost || this.stackRider || inFormation(this) || this.lureToy || this.trip?.stackTarget) return false;
     if (!toy || !toys.includes(toy) || this.userMoved || this.mode === 'held' || this.mode === 'fall' || this.mode === 'ledge' || this.mode === 'slide' || this.mode === 'wallslide') return false;
     if (this.mode === 'rest' && this.act === 'eat') return false;
     if (this.at === 'bar' && !allowBar) return false;
-    this.places = spots(space, this.fullK);
-    const target = this.toySpot(toy);
+    const sc = screenOf(this.scr) || space;
+    const target = withScreen(this.scr, () => {
+      this.places = spots(sc, this.fullK);
+      return this.toySpot(toy);
+    });
     if (!target) return false;
     const pinned = pinZone();
     if (respectPin && pinned !== 'free' && (this.at !== pinned || target.at !== pinned)) return false;
@@ -3201,6 +4702,7 @@ class Pet {
 
   /** 礼貌让开停留鼠标（步距加大，干净让出按钮与输入区；开启区域固定时优先在固定区内躲避） */
   dodgeCursor(mx) {
+    if ((this.inOnsen && onsenActive) || (this.onsenEntering && onsenActive)) return;
     const p = this.here;
     if (!p) return;
     this.lastDodge = now;
@@ -3237,6 +4739,13 @@ class Pet {
   settle() {
     this.places = spots(space, this.fullK, this.userMoved);
     if (this.mode === 'held' || (this.stackHost && (this.stackRoot().grab?.carryTower || this.stackRoot().towerFall))) return;
+    if (this.inOnsen && onsenActive && onsenPool && sameScr(this, onsenPool)) {
+      if (onsenGrab) return;
+      this.at = onsenPool.at; this.id = onsenPool.id; this.k = this.fullK;
+      this.x = clamp(this.x, onsenPool.innerL + 8, onsenPool.innerR - 8);
+      this.y = onsenBatherY(onsenPool, this);
+      return;
+    }
     if (!space || space.full) {
       this.detachHost();
       this.scatterRiders();
@@ -3397,6 +4906,14 @@ class Pet {
       if (!this.stackHost || !this.stackHost.canHost(this) || (!this.stackRider && Math.random() < 0.25)) {
         const wasBar = this.at === 'bar' || isBarHangRoot(this.stackRoot());
         this.detachHost();
+        const wasInOnsen = this.inOnsen;
+        this.inOnsen = false;
+        this.onsenEntering = false;
+        if (wasInOnsen && onsenActive && onsenPool) {
+          spawnFx('splash', this.x, onsenPool.y - onsenPool.waterH, { dir: this.face, scr: this.scr });
+          playSfx('splash', 0.16);
+          rebalanceOnsenBathers(true);
+        }
         if (pinned === 'wall') return this.send('wall', true);
         const barSpots = wasBar && (pinned === 'free' || pinned === 'bar') ? this.places.filter(q => q.at === 'bar') : [];
         const pinSpots = pinned !== 'free' ? this.places.filter(q => q.at === pinned) : [];
@@ -3453,7 +4970,7 @@ class Pet {
       }
       const r = Math.random();
       if (on('creative') && !formation && !toys.some(t => t.grab) && r < 0.14) {
-        const wallCrew = pets.filter(o => o.mode === 'wallcling' && o.wallDir === this.wallDir && !o.grab && !o.stackHost && !o.stackRider);
+        const wallCrew = pets.filter(o => sameScr(this, o) && o.mode === 'wallcling' && o.wallDir === this.wallDir && !o.grab && !o.stackHost && !o.stackRider);
         if (wallCrew.length >= 2 && wallCrew.includes(this) && startFormation(wallCrew)) return;
       }
       const bBot = barBottom(space), flY = floorY(space);
@@ -3550,6 +5067,20 @@ class Pet {
       }
     }
     const creative = on('creative');
+    // 泡汤中的水豚安稳留在汤池范围内，轮换静坐、打盹与轻蒸汽，不半路跑出盆外
+    if (this.inOnsen && onsenActive && onsenPool && sameScr(this, onsenPool) && this.at === onsenPool.at && this.id === onsenPool.id) {
+      if (this.x >= onsenPool.innerL - 10 && this.x <= onsenPool.innerR + 10) {
+        this.y = onsenBatherY(onsenPool, this);
+        if (Math.random() < 0.35 && now >= (this.nextSteamAt || 0)) {
+          this.nextSteamAt = now + rand(7, 13);
+          spawnFx('steam', this.x, this.y - this.headH * 0.88, { scr: this.scr });
+        }
+        if (Math.random() < 0.25) return this.nap(rand(10, 18));
+        if (Math.random() < 0.2) { this.play(['glad', 0.85], ['sit', rand(8, 14)]); return; }
+        return this.sit(rand(8, 14));
+      }
+      this.inOnsen = false;
+    }
     if (planeFan && syncPlaneAlive() && creative && (p.at === 'floor' || p.at === 'dock') && inside(p, planeFan.x, 80) && Math.random() < 0.1) {
       return this.walk(clamp(planeFan.x + rand(-55, 55), p.l, p.r), false, () => {
         this.sit(rand(5, 9));
@@ -3557,8 +5088,61 @@ class Pet {
       });
     }
     const r = Math.random() / lively();
+    // Dock 专属物理互动：轻拨脚下应用图标 / 嗅回收站寻宝
+    if (creative && this.at === 'dock' && space.dock?.items?.length && r < 0.24) {
+      const bin = space.dock.items.find(it => it.kind === 'bin' && inside(p, clamp(it.x + it.w * 0.5, p.l, p.r), 24));
+      if (bin && Math.random() < 0.45) {
+        const bx = clamp(bin.x + bin.w * 0.5, p.l, p.r);
+        return this.walk(bx, false, () => {
+          this.face = (bin.x + bin.w * 0.5) >= this.x ? 1 : -1;
+          pokeDockItem(this.scr, bin, this.face * 9, 6);
+          if (!this.hasOrange) {
+            this.restoreOrange();
+            playSfx('pop', 0.22);
+            this.say(L('在回收站旁捡回一颗好橘子！', 'Found a good orange by the Bin!'), 1.8, 'orange');
+          } else {
+            this.say(pickLine('bin_sniff', [L('回收站里没藏着甜橘子吧？', 'Any sweet oranges in the Bin?'), L('帮你的桌面嗅嗅有没有宝贝～', 'Sniffing around for treasure~')]), 1.8, 'chill');
+          }
+          this.play(['look', 1.4], ['idle', 1]);
+        });
+      }
+      if (canPoke && Math.random() < 0.65) {
+        const apps = space.dock.items.filter(it => (it.kind === 'app' || it.kind === 'group') && inside(p, clamp(it.x + it.w * 0.5, p.l, p.r), 20));
+        if (apps.length) {
+          const it = any(apps);
+          const ix = clamp(it.x + it.w * 0.5, p.l, p.r);
+          return this.walk(ix, false, () => {
+            const side = any([-1, 1]);
+            if (pokeDockItem(this.scr, it, side * 11, 8)) {
+              playSfx('boop', 0.18);
+              this.squash(1.08, 0.92);
+              this.say(pickLine('dock_poke', [L('嘿！拨一下这个图标～', 'Boop! Poked this icon~'), L('晃一晃，提提神！', 'Wiggle wiggle~')]), 1.5, 'happy');
+            }
+            this.play(['glad', 0.9], ['idle', 1]);
+          });
+        }
+      }
+    }
+    // 多显示器自由模式：偶发跑到接壤屏边溜去隔壁屏幕串门（多只时首只留主屏以兼容 v0.3.1 菜单定位）
+    if (creative && pinned === 'free' && screenList.length > 1 && on('multiscreen') && (pets.length === 1 || this.i > 0) && !this.stackRider && !this.stackHost && r < 0.08) {
+      const side = any(['left', 'right']);
+      const edgeX = side === 'left' ? 4 : space.w - 4;
+      const nb = findNeighborScreen(this.scr, side, edgeX, this.y);
+      if (nb && inside(p, side === 'left' ? p.l : p.r, 36)) {
+        const walkX = side === 'left' ? p.l : p.r;
+        return this.walk(walkX, true, () => {
+          this.scr = nb.scr;
+          this.x = side === 'left' ? nb.space.w - this.half - 16 : this.half + 16;
+          this.y = clamp(nb.y, barBottom(nb.space) + this.headH + 10, floorY(nb.space));
+          this.face = side === 'left' ? -1 : 1;
+          this.places = spots(nb.space, this.fullK);
+          this.tumble(this.face * 240, -180);
+          this.say(L('去隔壁屏幕串门咯～', 'Visiting the other screen~'), 1.8, 'happy');
+        });
+      }
+    }
     const others = this.free(this.places.filter(o => o !== p && (pinned === 'free' || o.at === pinned)));
-    const pals = pets.filter(o => o !== this && o.canHost() && (pinned === 'free' || o.at === pinned));
+    const pals = pets.filter(o => o !== this && sameScr(this, o) && o.canHost() && (pinned === 'free' || o.at === pinned));
     if (creative && this.at === 'bar' && space.island?.open && r < 0.32) {
       const island = spaceBoxes.islandBox, left = this.x < island.l;
       const rawEdge = left ? island.l - this.half - 3 : island.r + this.half + 3;
@@ -3589,13 +5173,13 @@ class Pet {
     }
     // 顶栏无聊时纵身跳水（固定顶栏时不跳走），或与顶栏同伴自主挂串叠罗汉
     if (creative && this.at === 'bar' && pals.length && r < 0.12 && !toys.some(t => t.grab)) {
-      const crew = pets.filter(o => readyForStack(o) && o.at === 'bar' && !o.stackHost && !o.stackRider && !o.then && o.act !== 'sleep');
+      const crew = pets.filter(o => sameScr(this, o) && readyForStack(o) && o.at === 'bar' && !o.stackHost && !o.stackRider && !o.then && o.act !== 'sleep');
       if (crew.length >= 2 && crew.includes(this) && startFormation(crew)) return;
     }
     if (creative && pinned === 'free' && this.at === 'bar' && on('floor_top') && r < 0.16) return this.diveFromBar();
     if (creative && this.at !== 'bar' && pals.length && r < 0.16 && !toys.some(t => t.grab)) {
       // 附近已有未满 5 层的静置罗汉塔时，空闲豚可主动跳上去加层（不限大小顺序！）
-      const existingRoot = pets.find(o => o !== this && !o.grab && !o.stackHost && o.stackRider && !o.collapseWarned
+      const existingRoot = pets.find(o => o !== this && sameScr(this, o) && !o.grab && !o.stackHost && o.stackRider && !o.collapseWarned
         && o.mode === 'rest' && o.at === this.at && o.id === this.id && Math.abs(o.x - this.x) <= 420
         && o.tower().length < Math.min(5, pets.length));
       if (existingRoot && !formation && Math.random() < 0.45) {
@@ -3605,7 +5189,7 @@ class Pet {
           return;
         }
       }
-      const crew = pets.filter(o => readyForStack(o) && o.at === this.at && o.id === this.id
+      const crew = pets.filter(o => sameScr(this, o) && readyForStack(o) && o.at === this.at && o.id === this.id
         && !o.stackHost && !o.stackRider && !o.then && !o.followTarget && !o.chaseToy && o.act !== 'sleep');
       if (crew.length >= 2 && crew.includes(this) && startFormation(crew)) return;
     }
@@ -3865,7 +5449,7 @@ class Pet {
     let c = null, top = null, seatX = 0, seatY = Infinity;
     for (let i = 0; i < pets.length; i++) {
       const base = pets[i];
-      if (base === this || !catchBase(base)) continue;
+      if (base === this || !sameScr(this, base) || !catchBase(base)) continue;
       const tip = towerTop(base);
       if (tip.grab) continue;
       const seat = stackSeat(tip, this, this.seat);
@@ -3961,7 +5545,7 @@ class Pet {
     const chain = on('creative') && now < this.chainUntil ? this.bowlingChain : 0;
     if (speed < (chain ? P.bowlingMin * 0.46 : P.bowlingMin)) return;
     for (const o of pets) {
-      if (o === this || o.grab || o.userMoved || o.mode === 'gone' || o.mode === 'held' || now - o.lastHitBy < 0.45) continue;
+      if (o === this || !sameScr(this, o) || o.grab || o.userMoved || (o.inOnsen && onsenActive) || o.mode === 'gone' || o.mode === 'held' || now - o.lastHitBy < 0.45) continue;
       if (o.stackRoot() === this.stackRoot() || (o.stackHost && (o.stackRoot().grab || o.stackRoot().towerFall))) continue;
       const dx = o.x - this.x, dy = (o.y - o.headH * 0.5) - (this.y - this.headH * 0.5);
       if (Math.abs(dx) < (this.half + o.half) * 0.8 && Math.abs(dy) < (this.headH + o.headH) * 0.42) {
@@ -4027,7 +5611,7 @@ class Pet {
 
   stepFollow(dt) {
     const leader = this.followTarget, q = this.here;
-    if (!on('creative') || !q || now > this.trainUntil || leader.removed || leader.grab || leader.at !== this.at
+    if (!on('creative') || !q || now > this.trainUntil || !sameScr(this, leader) || leader.removed || leader.grab || leader.at !== this.at
         || !['walk', 'rest'].includes(leader.mode) || leader.stackRider || this.chaseToy || this.grab) {
       this.followTarget = null;
       return;
@@ -4052,6 +5636,10 @@ class Pet {
   /** 走一步，返回多少毫秒后再来 */
   step(dt) {
     const ms = motionMs();
+    if (onsenGrab && this.inOnsen && onsenActive && onsenPool && sameScr(this, onsenPool)) {
+      this.until = Math.max(this.until, now + 0.35);
+      return 48;
+    }
     this.relaxSquash(dt);
     if (!playfulPhysics()) {
       this.spinV = this.tilt = 0;
@@ -4158,7 +5746,8 @@ class Pet {
     if (this.freezeUntil > now) return Math.min(ms, Math.max(4, (this.freezeUntil - now) * 1000));
 
     // 鼠标停留防遮挡检测（0.75s 响应，范围完整覆盖可点击图层 + 22px 边距，微动不轻易打断计时）
-    if (on('dodge') && this.mouse && !this.catchTarget && !inFormation(this) && !this.stackPreview && !toys.some(grabbed) && !pets.some(grabbed)
+    if (on('dodge') && this.mouse && !(this.inOnsen && onsenActive) && !(this.onsenEntering && onsenActive) && !onsenGrab
+        && !this.catchTarget && !inFormation(this) && !this.stackPreview && !toys.some(grabbed) && !pets.some(grabbed)
         && (this.mode === 'rest' || this.mode === 'wallcling' || this.mode === 'stack') && this.at !== 'bar'
         && now - this.lastDodge > 2.5 && !this.stackProtected()) {
       const hitHalfX = (CELL.w * this.k) * 0.5 + 22, hitH = CELL.h * this.k + 18;
@@ -4182,6 +5771,14 @@ class Pet {
             this.lastDodge = now; this.hoverStart = 0;
             const host = this.stackHost;
             this.detachHost();
+        const wasInOnsen = this.inOnsen;
+        this.inOnsen = false;
+        this.onsenEntering = false;
+        if (wasInOnsen && onsenActive && onsenPool) {
+          spawnFx('splash', this.x, onsenPool.y - onsenPool.waterH, { dir: this.face, scr: this.scr });
+          playSfx('splash', 0.16);
+          rebalanceOnsenBathers(true);
+        }
             const fl = this.nearest(true);
             if (fl) { this.say(L('先下来给你腾个地儿', 'Hopping down to make room'), 1.3, 'chill'); this.go(fl, clamp(this.x + (this.mouse.x > this.x ? -180 : 180), fl.l, fl.r)); }
             if (host) host.dodgeCursor(this.mouse.x);
@@ -4649,10 +6246,24 @@ class Pet {
         }
         this.x += this.vx * dt;
         this.vx *= Math.exp(-4.8 * dt);
+        if (this.at === 'dock' && Math.abs(this.vx) > 85) {
+          pokeDockAt(this.scr, this.x, clamp(this.vx * 0.025, -14, 14), 8);
+        }
         if (this.x < this.half || this.x > space.w - this.half) {
+          const edge = this.x < this.half ? 'left' : 'right';
+          const nb = Math.abs(this.vx) > 150 ? findNeighborScreen(this.scr, edge, this.x, this.y) : null;
+          if (nb) {
+            this.scr = nb.scr;
+            this.x = edge === 'left' ? nb.space.w - this.half - 12 : this.half + 12;
+            this.y = clamp(nb.y, barBottom(nb.space) + this.headH + 8, floorY(nb.space));
+            this.places = spots(nb.space, this.fullK);
+            this.mode = 'fall'; this.at = null; this.id = undefined; this.v = -110;
+            this.say(L('滑去隔壁屏幕啦～', 'Sliding to the other screen~'), 1.5, 'happy');
+            return ms;
+          }
           this.x = clamp(this.x, this.half, space.w - this.half);
           this.vx *= -0.5;
-          spawnFx('wall', this.x <= this.half + 2 ? 8 : space.w - 8, this.y - this.headH * 0.4, { dir: this.x <= this.half + 2 ? 1 : -1 });
+          spawnFx('wall', this.x <= this.half + 2 ? 8 : space.w - 8, this.y - this.headH * 0.4, { dir: this.x <= this.half + 2 ? 1 : -1, scr: this.scr });
         }
         this.x = clamp(this.x, p.l, p.r);
         if (Math.abs(this.vx) > 160 && Math.random() < 12 * dt) spawnFx(playfulPhysics() ? 'spark' : 'dust', this.x - Math.sign(this.vx) * this.half * 0.6, this.y - 4, { dir: -Math.sign(this.vx) });
@@ -4662,7 +6273,7 @@ class Pet {
           const sDir = Math.sign(this.vx);
           for (let j = 0; j < pets.length; j++) {
             const o = pets[j];
-            if (o === this || o.removed || o.mode !== 'rest' || o.grab || o.stackHost || o.stackRider || inFormation(o)) continue;
+            if (o === this || o.removed || (o.inOnsen && onsenActive) || o.mode !== 'rest' || o.grab || o.stackHost || o.stackRider || inFormation(o)) continue;
             if (o.at !== this.at || o.id !== this.id || Math.abs(o.y - this.y) >= 4) continue;
             const ahead = (o.x - this.x) * sDir;
             if (ahead > 0 && ahead < (this.half + o.half) * 0.95) {
@@ -4788,11 +6399,22 @@ class Pet {
     this.x += this.vx * dt;
     this.y += this.v * dt;
 
-    // 1. 左右屏幕壁：按速度分级互动（轻扔直接抱住 / 中速长距离贴墙下滑 / 大力猛砸或陡峭斜上冲天高弹力反弹）
+    // 1. 左右屏幕壁：先检测多屏抛越，再按速度分级互动
     if (this.x < this.half || this.x > space.w - this.half) {
       const dir = this.x < this.half ? -1 : 1; // -1 撞左墙，1 撞右墙
-      this.x = clamp(this.x, this.half, space.w - this.half);
       const hitVx = Math.abs(this.vx);
+      const edge = dir < 0 ? 'left' : 'right';
+      const nb = pinZone() === 'free' && hitVx > 180 ? findNeighborScreen(this.scr, edge, this.x, this.y) : null;
+      if (nb) {
+        const sub = this.stackRider ? this.tower() : [this];
+        for (const m of sub) m.scr = nb.scr;
+        this.x = dir < 0 ? nb.space.w - this.half - 12 : this.half + 12;
+        this.y = clamp(nb.y, barBottom(nb.space) + this.headH + 8, floorY(nb.space));
+        this.places = spots(nb.space, this.fullK);
+        this.say(L('飞去隔壁屏幕串门咯～', 'Flying over to the other screen~'), 1.6, 'happy');
+        return ms;
+      }
+      this.x = clamp(this.x, this.half, space.w - this.half);
       if (playfulPhysics() && hitVx >= P.wallCling) this.popHeadOrange(-this.vx);
       const visible = this.y > bBot + 24 && this.y < floor - 14;
       // 只有撞墙时仍高速陡峭朝上飞才跳过抱壁继续冲天；常规向左右抛掷一律走三档侧壁互动
@@ -4959,7 +6581,16 @@ class Pet {
       }
     }
 
-    // 5. 底部 Dock 或屏幕底边：弹性回弹 + 水平滑行刹车
+    // 5. 底部 Dock 或屏幕底边：弹性回弹 + 水平滑行刹车（若正巧坠入营业中的温泉水面，直接深水炸弹入桶！）
+    if (onsenActive && onsenPool && !onsenGrab && !this.stackRider && sameScr(this, onsenPool) && this.v > 0) {
+      const waterY = onsenPool.y - onsenPool.waterH;
+      if (wasY <= waterY + 14 && this.y >= waterY && this.x >= onsenPool.innerL && this.x <= onsenPool.innerR) {
+        const mates = pets.filter(o => o !== this && o.inOnsen && !o.removed && sameScr(o, onsenPool));
+        for (const m of mates) { m.squash(1.08, 0.92, true); m.next = 0; }
+        enterOnsenBath(this, this.x, L('扑通！深水炸弹入汤 ♨', 'Cannonball into the hot spring ♨'));
+        return ms;
+      }
+    }
     const dockSpot = this.v > 0 && this.places.find(p => p.at === 'dock' && p.y >= wasY - 8 && p.y <= this.y && inside(p, this.x));
     const groundY = dockSpot ? dockSpot.y : floor;
     if (this.v > 0 && this.y >= groundY) {
@@ -5082,7 +6713,9 @@ class Pet {
     const root = this.stackRoot(), hangRoot = isBarHangRoot(root), isHangRider = this.mode === 'stack' && hangRoot;
     const bare = !this.hasOrange || isHangRider || (this.stackRider != null && !hangRoot);
     const count = bare ? 0 : this.extraOranges;
-    const hatKind = !isHangRider && (!this.stackRider || hangRoot) && now >= this.paperHatUntil ? petHat(this.i) : 'none';
+    const hatKind = !isHangRider && (!this.stackRider || hangRoot) && now >= this.paperHatUntil
+      ? petHat(this.i)
+      : 'none';
     const n = this.cell(), qDeg = this.angle();
     const preview = this.stackPreview && on('creative') && fxMode() !== 'off';
     const inGlove = (this.mode === 'held' && !!this.grab) || !!this.grab?.rubbing;
@@ -5096,7 +6729,7 @@ class Pet {
       const gain = moving ? 1 : clamp((this.crownSettleAt - now) / 0.3, 0, 1);
       if (gain) wobble = Math.round(15 * gain * Math.sin(now * 2.4 + this.i)) / 10;
     }
-    const hatH = hatKind !== 'none' && hatKind !== 'towel' ? 16 * this.k : 0;
+    const hatH = hatKind !== 'none' ? 16 * this.k : 0;
     const crownH = count * 20 * this.k + hatH;
     let lw, lh, ox, oy, vx, vy, gx = 0, gy = 0;
     if (this.onWall) {
@@ -5144,10 +6777,10 @@ class Pet {
       paint.n = n; paint.face = this.face; paint.sw = sw; paint.sh = sh; paint.deg = qDeg;
       paint.bare = bare; paint.count = count; paint.wobble = wobble; paint.preview = preview; paint.hatKind = hatKind; paint.gloveSig = gloveSig;
     }
-    if (look === this.shown && paint.vx === vx && paint.vy === vy && wantNear === this.lastNear) return;
+    if (look === this.shown && paint.vx === vx && paint.vy === vy && wantNear === this.lastNear && layerScr.get(this.name) === normScr(this.scr)) return;
     paint.vx = vx; paint.vy = vy;
     const x = +vx.toFixed(1), y = +vy.toFixed(1);
-    if (look === this.shown && this.move.x === x && this.move.y === y && wantNear === this.lastNear) return;
+    if (look === this.shown && this.move.x === x && this.move.y === y && wantNear === this.lastNear && layerScr.get(this.name) === normScr(this.scr)) return;
     this.move.x = x; this.move.y = y;
     const v = look === this.shown && wantNear === this.lastNear ? this.move : { x, y };
     if (look !== this.shown) {
@@ -5192,7 +6825,7 @@ class Pet {
       if (wantNear !== this.lastNear) v.near = wantNear;
     }
     this.shown = look; this.lastNear = wantNear;
-    setLayer(this.name, v);
+    setLayer(this.name, v, this.scr);
   }
   dismissIdleTalk() {
     if (this.talk?.idleOnly) this.talk.until = Math.min(this.talk.until, now + 0.18);
@@ -5205,36 +6838,69 @@ class Pet {
     const hasBadge = textPx >= 32;
     const bw = Math.ceil(clamp(textPx + (hasBadge ? 34 : 22), 54, 340));
     const bh = 26, lw = bw + 10, lh = bh + 7;
-    this.talk = { until: now + secs, w: lw, h: lh, bw, bh, clean, mood: kind, hasBadge, idleOnly: !!idleOnly, tailSig: '', move: {} };
+    this.talk = { born: now, until: now + secs, w: lw, h: lh, bw, bh, clean, mood: kind, hasBadge, idleOnly: !!idleOnly, tailSig: '', move: {}, posBuf: {} };
     this.drawTalk(true);
+  }
+  talkAnchor(out = {}) {
+    const n = this.cell(), qDeg = this.angle();
+    const root = this.stackRoot(), hangRoot = isBarHangRoot(root), isHangRider = this.mode === 'stack' && hangRoot;
+    const bare = !this.hasOrange || isHangRider || (this.stackRider != null && !hangRoot);
+    const count = bare ? 0 : this.extraOranges;
+    const hatH = this.paint.hatH || 0;
+    if (this.onWall) {
+      const fp = this.fruitPos(n, count, qDeg);
+      const ext = (bare ? -6 : 14) * this.k + hatH;
+      out.tipX = fp.x - this.wallDir * ext;
+      out.headX = out.tipX;
+      out.topY = this.y - this.half;
+      out.bottomY = this.y + this.half;
+      out.midY = this.y;
+      return out;
+    }
+    const baseFp = this.fruitPos(n, 0, qDeg);
+    const fp = count ? this.fruitPos(n, count, qDeg) : baseFp;
+    out.headX = baseFp.x;
+    out.topY = (bare ? baseFp.y + 11 * this.k : fp.y - 13.5 * this.k) - hatH;
+    out.bottomY = this.y;
+    if (this.mode === 'held' && this.grab) {
+      out.topY = Math.min(out.topY, this.grab.curY - 38);
+      out.bottomY = Math.max(out.bottomY, this.grab.curY + 12);
+    }
+    out.midY = (out.topY + out.bottomY) * 0.5;
+    out.tipX = out.headX;
+    return out;
   }
   drawTalk(force = false) {
     const t = this.talk, { w, h, bw, bh, clean, mood, hasBadge } = t;
-    const pos = this.above(force ? {} : t.move);
-    const tailSig = `${pos.dir}:${pos.tBin}`;
+    const pos = this.above(t.posBuf || (t.posBuf = {}));
+    const tailSig = `${pos.dir}:${pos.tailX}:${pos.tailY}`;
     const needDraw = force || tailSig !== t.tailSig;
+    const activeCount = pets.reduce((n, o) => n + (sameScr(this, o) && o.talk && o.talk.until > now ? 1 : 0), 0);
     t.px = this.x; t.py = this.y; t.face = this.face; t.k = this.k; t.extra = this.extraOranges;
+    t.act = this.act; t.hasOrange = this.hasOrange; t.mode = this.mode; t.tiltBin = Math.round(this.tilt / 3);
+    t.scr = this.scr; t.activeCount = activeCount;
     t.wall = this.onWall; t.rider = !!this.stackRider; t.seq = spaceSeq; t.hatH = this.paint.hatH;
-    if (!needDraw && pos.x === t.x && pos.y === t.y) return;
+    if (!needDraw && pos.x === t.x && pos.y === t.y && layerScr.get(`say${this.i}`) === normScr(this.scr)) return;
     t.x = pos.x; t.y = pos.y;
     const out = needDraw ? { x: pos.x, y: pos.y } : t.move;
+    if (!needDraw) { out.x = pos.x; out.y = pos.y; }
     if (needDraw) {
       t.tailSig = tailSig;
       const th = TALK_THEMES[mood] ?? TALK_THEMES.chill;
       const bx = 5, by = pos.dir === 'up' ? 6 : 1;
       const draw = [];
-      draw.push(`rect ${bx} ${n1(by + 1.3)} ${bw} ${bh} 13 ${th.shadow}`);
+      const rich = desk.api >= 9;
+      draw.push(`rect ${bx} ${n1(by + 1.5)} ${bw} ${bh} 13 ${rich ? th.shadow : '#5C4028'}`);
       draw.push(`rect ${bx} ${by} ${bw} ${bh} 13 ${th.border}`);
-      const frac = 0.22 + pos.tBin * 0.14;
-      const tx = clamp(bx + bw * frac, bx + 16, bx + bw - 16);
+      const tx = clamp(bx + pos.tailX, bx + 15, bx + bw - 15);
       if (mood === 'sleep') {
         if (pos.dir === 'up') {
-          draw.push(`circle ${n1(tx)} ${n1(by - 2)} 2.8 ${th.border}`, `circle ${n1(tx)} ${n1(by - 2)} 1.7 ${th.bg}`);
-          draw.push(`circle ${n1(tx + 3)} ${n1(by - 5.2)} 1.7 ${th.border}`, `circle ${n1(tx + 3)} ${n1(by - 5.2)} 0.9 ${th.bg}`);
+          draw.push(`circle ${n1(tx)} ${n1(by - 2)} 2.8 ${th.border}`, `circle ${n1(tx)} ${n1(by - 2)} 1.7 ${th.hiBg}`);
+          draw.push(`circle ${n1(tx + 3)} ${n1(by - 5.2)} 1.7 ${th.border}`, `circle ${n1(tx + 3)} ${n1(by - 5.2)} 0.9 ${th.hiBg}`);
         } else if (pos.dir === 'left') {
-          draw.push(`circle ${n1(bx - 1.8)} ${n1(by + bh * 0.54)} 2.6 ${th.border}`, `circle ${n1(bx - 1.8)} ${n1(by + bh * 0.54)} 1.5 ${th.bg}`);
+          draw.push(`circle ${n1(bx - 1.8)} ${n1(by + pos.tailY)} 2.6 ${th.border}`, `circle ${n1(bx - 1.8)} ${n1(by + pos.tailY)} 1.5 ${th.hiBg}`);
         } else if (pos.dir === 'right') {
-          draw.push(`circle ${n1(bx + bw + 1.8)} ${n1(by + bh * 0.54)} 2.6 ${th.border}`, `circle ${n1(bx + bw + 1.8)} ${n1(by + bh * 0.54)} 1.5 ${th.bg}`);
+          draw.push(`circle ${n1(bx + bw + 1.8)} ${n1(by + pos.tailY)} 2.6 ${th.border}`, `circle ${n1(bx + bw + 1.8)} ${n1(by + pos.tailY)} 1.5 ${th.hiBg}`);
         } else {
           draw.push(`circle ${n1(tx)} ${n1(by + bh + 2)} 2.7 ${th.border}`, `circle ${n1(tx)} ${n1(by + bh + 2)} 1.6 ${th.bg}`);
           draw.push(`circle ${n1(tx + 3.2)} ${n1(by + bh + 4.8)} 1.6 ${th.border}`, `circle ${n1(tx + 3.2)} ${n1(by + bh + 4.8)} 0.9 ${th.bg}`);
@@ -5244,18 +6910,18 @@ class Pet {
         draw.push(`poly 2.8 ${th.bg} ${n1(tx - 3.2)} ${n1(by + bh - 2.2)} ${n1(tx)} ${n1(by + bh + 2.5)} ${n1(tx + 3.2)} ${n1(by + bh - 2.2)}`);
       } else if (pos.dir === 'up') {
         draw.push(`poly 3.2 ${th.border} ${n1(tx - 4.4)} ${n1(by + 1.8)} ${n1(tx)} ${n1(by - 4.2)} ${n1(tx + 4.4)} ${n1(by + 1.8)}`);
-        draw.push(`poly 2.8 ${th.bg} ${n1(tx - 3.2)} ${n1(by + 2.2)} ${n1(tx)} ${n1(by - 2.5)} ${n1(tx + 3.2)} ${n1(by + 2.2)}`);
+        draw.push(`poly 2.8 ${th.hiBg} ${n1(tx - 3.2)} ${n1(by + 2.2)} ${n1(tx)} ${n1(by - 2.5)} ${n1(tx + 3.2)} ${n1(by + 2.2)}`);
       } else if (pos.dir === 'left') {
-        const ty = by + bh * 0.52;
+        const ty = by + pos.tailY;
         draw.push(`poly 3.0 ${th.border} ${n1(bx + 1.8)} ${n1(ty - 4)} ${n1(bx - 3.6)} ${n1(ty)} ${n1(bx + 1.8)} ${n1(ty + 4)}`);
         draw.push(`poly 2.6 ${th.bg} ${n1(bx + 2.2)} ${n1(ty - 2.8)} ${n1(bx - 2.1)} ${n1(ty)} ${n1(bx + 2.2)} ${n1(ty + 2.8)}`);
       } else {
-        const ty = by + bh * 0.52;
+        const ty = by + pos.tailY;
         draw.push(`poly 3.0 ${th.border} ${n1(bx + bw - 1.8)} ${n1(ty - 4)} ${n1(bx + bw + 3.6)} ${n1(ty)} ${n1(bx + bw - 1.8)} ${n1(ty + 4)}`);
         draw.push(`poly 2.6 ${th.bg} ${n1(bx + bw - 2.2)} ${n1(ty - 2.8)} ${n1(bx + bw + 2.1)} ${n1(ty)} ${n1(bx + bw - 2.2)} ${n1(ty + 2.8)}`);
       }
-      draw.push(`rect ${n1(bx + 1.5)} ${n1(by + 1.5)} ${n1(bw - 3)} ${n1(bh - 3)} 11.5 ${th.bg}`);
-      draw.push(`line ${n1(bx + 12)} ${n1(by + 2.6)} ${n1(bx + bw - 12)} ${n1(by + 2.6)} 1 ${th.hi}`);
+      draw.push(`rect ${n1(bx + 1.5)} ${n1(by + 1.5)} ${n1(bw - 3)} ${n1(bh - 3)} 11.5 ${desk.api >= 12 ? `g(90,${th.hiBg},${th.bg})` : th.bg}`);
+      draw.push(`line ${n1(bx + 12)} ${n1(by + 2.6)} ${n1(bx + bw - 12)} ${n1(by + 2.6)} 1 ${rich ? th.hi : '#FFFFFF'}`);
       if (hasBadge) {
         const cx = bx + 11.5, cy = by + bh * 0.5;
         if (mood === 'orange') {
@@ -5278,43 +6944,96 @@ class Pet {
       draw.push(`text ${n1(textX)} ${n1(by + 0.8)} ${n1(textW)} ${n1(bh - 2.2)} 12 c ${th.fg} ${clean}`);
       Object.assign(out, { w, h, hit: false, draw });
     }
-    setLayer(`say${this.i}`, out);
+    setLayer(`say${this.i}`, out, this.scr);
   }
   updateTalk() {
     const t = this.talk;
+    const activeCount = pets.reduce((n, o) => n + (sameScr(this, o) && o.talk && o.talk.until > now ? 1 : 0), 0);
+    const tiltBin = Math.round(this.tilt / 3);
     if (t.px !== this.x || t.py !== this.y || t.face !== this.face || t.k !== this.k
         || t.extra !== this.extraOranges || t.wall !== this.onWall || t.rider !== !!this.stackRider
+        || t.act !== this.act || t.hasOrange !== this.hasOrange || t.mode !== this.mode
+        || t.tiltBin !== tiltBin || t.scr !== this.scr || t.activeCount !== activeCount
         || t.seq !== spaceSeq || t.hatH !== this.paint.hatH) this.drawTalk();
   }
   above(pos = {}) {
-    const minTop = Math.max(4, barBottom(space) + 4);
-    const maxX = Math.max(4, space.w - this.talk.w - 4);
-    let x = this.x + this.face * 18 * this.k - this.talk.w / 2;
-    const gloveH = (this.mode === 'held' && this.grab) ? 34 : 0;
-    const height = this.headH + 20 * this.k * this.extraOranges + (this.paint.hatH || 0) + gloveH;
-    let y = this.y - height - 35;
-    let dir = 'down';
+    const env = screenOf(this.scr);
+    const minTop = Math.max(4, barBottom(env) + 3);
+    const maxX = Math.max(4, env.w - this.talk.w - 4);
+    const maxY = Math.max(minTop, env.h - this.talk.h - 2);
+    const a = this.talkAnchor();
+    const isTopBar = this.at === 'bar' && !env.bar?.low;
+    const isHang = this.mode === 'stack' && isBarHangRoot(this.stackRoot());
+    const underBar = isTopBar || isHang || (!this.onWall && !this.stackRider && a.topY - this.talk.h - 3 < minTop);
+    let x, y, dir;
     if (this.onWall) {
-      const tipX = this.x - this.wallDir * height;
-      x = this.wallDir < 0 ? tipX + 6 : tipX - this.talk.w - 6;
-      y = this.y - this.half - 10;
+      x = this.wallDir < 0 ? a.tipX + 6 : a.tipX - this.talk.w - 6;
+      y = a.midY - this.talk.h * 0.52;
       dir = this.wallDir < 0 ? 'left' : 'right';
-    } else if (y < minTop + 28 || this.stackRider || (this.mode === 'stack' && isBarHangRoot(this.stackRoot()))) {
+    } else if (underBar) {
+      // 顶栏及近顶区：气泡严格围绕真实头部水平居中并放在宠物正下方（朝上箭头），绝不套用侧边偏移
+      x = a.headX - this.talk.w / 2;
+      y = a.bottomY + 3;
+      dir = 'up';
+    } else if (this.stackRider) {
       const right = this.x + this.half + 6, left = this.x - this.half - 6 - this.talk.w;
       const goRight = right <= maxX && (left < 4 || this.face > 0);
-      const side = goRight ? right : left;
-      const underBar = side < 4 || side > maxX || (this.at === 'bar' && !this.stackHost);
-      const sideY = underBar ? this.y + 6 : this.y - this.headH * 0.48 - 16;
-      const shift = this.stackRider || (this.mode === 'stack' && isBarHangRoot(this.stackRoot())) ? 1 : ease(clamp((minTop + 28 - y) / 28, 0, 1));
-      x += (side - x) * shift;
-      y += (sideY - y) * shift;
-      if (shift >= 0.45) dir = underBar ? 'up' : (goRight ? 'left' : 'right');
+      x = goRight ? right : left;
+      y = a.midY - this.talk.h * 0.52;
+      dir = goRight ? 'left' : 'right';
+    } else {
+      x = a.headX - this.talk.w / 2;
+      y = a.topY - this.talk.h - 3;
+      dir = 'down';
     }
-    pos.x = +clamp(x, 4, maxX).toFixed(1);
-    pos.y = +Math.max(minTop, Math.min(space.h - this.talk.h - 2, y)).toFixed(1);
+    x = clamp(x, 4, maxX);
+    y = clamp(y, underBar ? 4 : minTop, maxY);
+
+    // 同屏多气泡防重叠：避开更早出现且仍活跃的同伴气泡
+    const myBorn = this.talk.born ?? now;
+    const placed = [];
+    for (let i = 0; i < pets.length; i++) {
+      const o = pets[i];
+      if (o === this || !sameScr(this, o) || !o.talk || o.talk.until <= now || o.talk.x == null) continue;
+      const oBorn = o.talk.born ?? 0;
+      if (oBorn < myBorn || (oBorn === myBorn && o.i < this.i)) {
+        placed.push({ x: o.talk.x, y: o.talk.y, w: o.talk.w, h: o.talk.h });
+      }
+    }
+    const overlaps = (ax, ay) => placed.some(b =>
+      ax < b.x + b.w + 2 && ax + this.talk.w + 2 > b.x && ay < b.y + b.h + 2 && ay + this.talk.h + 2 > b.y);
+    if (placed.length && overlaps(x, y)) {
+      const minXKeepTail = clamp(a.headX - this.talk.w + 18, 4, maxX);
+      const maxXKeepTail = clamp(a.headX - 18, 4, maxX);
+      let resolved = false;
+      for (const b of placed) {
+        if (x < b.x + b.w + 2 && x + this.talk.w + 2 > b.x && y < b.y + b.h + 2 && y + this.talk.h + 2 > b.y) {
+          const goR = (x + this.talk.w / 2) >= (b.x + b.w / 2);
+          const tryList = goR ? [b.x + b.w + 4, b.x - this.talk.w - 4] : [b.x - this.talk.w - 4, b.x + b.w + 4];
+          for (const cand of tryList) {
+            if (cand >= minXKeepTail && cand <= maxXKeepTail && !overlaps(cand, y)) {
+              x = cand;
+              resolved = true;
+              break;
+            }
+          }
+          if (resolved) break;
+        }
+      }
+      if (!resolved) {
+        const step = dir === 'up' ? (this.talk.h + 3) : -(this.talk.h + 3);
+        for (let k = 1; k <= 4; k++) {
+          const ny = clamp(y + step * k, underBar ? 4 : minTop, maxY);
+          if (!overlaps(x, ny)) { y = ny; break; }
+        }
+      }
+    }
+
+    pos.x = +x.toFixed(1);
+    pos.y = +y.toFixed(1);
     pos.dir = dir;
-    const rel = clamp((this.x - (pos.x + 5)) / Math.max(20, this.talk.bw), 0.1, 0.9);
-    pos.tBin = clamp(Math.round((rel - 0.22) / 0.14), 0, 4);
+    pos.tailX = clamp(Math.round((a.headX - (pos.x + 5)) / 4) * 4, 15, this.talk.bw - 15);
+    pos.tailY = clamp(Math.round((a.midY - (pos.y + (dir === 'up' ? 6 : 1))) / 4) * 4, 8, this.talk.bh - 8);
     return pos;
   }
   drawRiders(carry = false) {
@@ -5388,6 +7107,7 @@ class Pet {
       this.tumble();
     }
     this.settle();
+    if (this.inOnsen && onsenActive) ensureOnsenZ();
   }
   rub() {
     const g = this.grab;
@@ -5396,7 +7116,10 @@ class Pet {
     if (!g.rubbing) {
       g.rubbing = true;
       this.then = this.meet = this.chaseToy = this.followTarget = null;
-      if (this.act === 'sleep') {
+      if (this.inOnsen && onsenActive) {
+        this.play(['glad', 1.1], ['sit', rand(8, 13)]);
+        this.say(L('呼噜呼噜…水温刚刚好 ♥', 'Purrr... water feels so cozy ♥'), 1.8, 'happy');
+      } else if (this.act === 'sleep') {
         this.dreaming = true; this.act = 'lie'; this.since = now; this.rollUntil = now + 1.8; this.nextHeart = now;
         this.say(any([L('呼噜…橘子山…', 'Zzz... mountain of oranges...'), L('再睡五分钟…', 'Five more minutes...')]));
       } else {
@@ -5539,16 +7262,18 @@ class Pet {
     if (!g.carryTower && toys.length && on('creative')) {
       for (let i = 0; i < toys.length; i++) {
         const o = toys[i];
-        if (o.grab || (o.poppedBy === this && now - o.born < 0.45)
+        if (!sameScr(this, o) || o.grab || (o.poppedBy === this && now - o.born < 0.45)
             || Math.hypot(o.x - this.x, o.y - (this.y - this.headH * 0.58)) > this.half * 0.85 + o.r) continue;
         this.squash(1.12, 0.88);
         if (!this.hasOrange) {
           removeOrange(o); this.restoreOrange();
-          spawnFx('crown_pop', this.x, this.y - this.headH * 0.8);
+          playSfx('pop', 0.22);
+          spawnFx('crown_pop', this.x, this.y - this.headH * 0.8, { scr: this.scr });
           this.say(L('半空捡回橘子！', 'Mid-air orange pickup!'), 1.3);
         } else {
           consumeOrange(this, o);
-          spawnFx('love', this.x, this.y - this.headH * 0.75, { combo: 3 });
+          playSfx('chirp', 0.22);
+          spawnFx('love', this.x, this.y - this.headH * 0.75, { combo: 3, scr: this.scr });
           this.say(L('空中喂食真香 ♥', 'Mid-air snack ♥'), 1.3);
         }
         break;
@@ -5557,7 +7282,7 @@ class Pet {
     if (!g.carryTower && on('creative') && Math.abs(g.vxSmooth) >= 120 && Math.abs(g.vxSmooth) <= 980 && now >= (g.nextHiFiveAt ?? 0)) {
       for (let i = 0; i < pets.length; i++) {
         const buddy = pets[i];
-        if (buddy === this || buddy.grab || buddy.act === 'sleep' || (buddy.mode !== 'rest' && buddy.mode !== 'stack')) continue;
+        if (buddy === this || !sameScr(this, buddy) || buddy.grab || buddy.act === 'sleep' || (buddy.mode !== 'rest' && buddy.mode !== 'stack')) continue;
         if (Math.abs(buddy.x - this.x) >= (this.half + buddy.half) * 0.72
             || Math.abs((buddy.y - buddy.headH * 0.65) - (this.y - this.headH * 0.35)) >= (this.headH + buddy.headH) * 0.38) continue;
         g.nextHiFiveAt = now + 1.4;
@@ -5566,7 +7291,8 @@ class Pet {
           buddy.face = this.x >= buddy.x ? 1 : -1;
           buddy.play(['glad', 0.9], ['idle', 1]);
         }
-        spawnFx('love', (this.x + buddy.x) * 0.5, buddy.y - buddy.headH * 0.75, { combo: 3 });
+        playSfx('chirp', 0.22);
+        spawnFx('love', (this.x + buddy.x) * 0.5, buddy.y - buddy.headH * 0.75, { combo: 3, scr: this.scr });
         buddy.say(L('空中击掌！', 'Mid-air high-paw!'), 1.2);
         this.say(L('芜湖～借过！', 'Wheee~ high five!'), 1.1);
         break;
@@ -5596,7 +7322,7 @@ class Pet {
       }
       return;
     }
-    if (!on('creative') || this.grab || this.mode !== 'rest' || this.at === 'bar' || this.act === 'sleep'
+    if (!on('creative') || this.grab || (this.inOnsen && onsenActive) || this.mode !== 'rest' || this.at === 'bar' || this.act === 'sleep'
         || this.catchTarget || this.lureToy || inFormation(this)) {
       this.orbitSum = 0; sample.ang = undefined; return;
     }
@@ -5652,8 +7378,14 @@ class Pet {
       const next = clamp(this.scaleMul * step, 0.6, 1.65);
       if (Math.abs(next - this.scaleMul) < 0.01) return;
       this.scaleMul = next;
-      this.settle();
-      if (!this.trip && this.at !== 'bar') this.k = this.fullK;
+      if (this.inOnsen && onsenActive && onsenPool && sameScr(this, onsenPool)) {
+        this.k = this.fullK;
+        this.y = onsenBatherY(onsenPool, this);
+        rebalanceOnsenBathers(true);
+      } else {
+        this.settle();
+        if (!this.trip && this.at !== 'bar') this.k = this.fullK;
+      }
       this.squash(e.delta > 0 ? 1.15 : 0.88, e.delta > 0 ? 1.15 : 0.88);
       this.say(e.delta > 0 ? L('变大啦', 'Bigger!') : L('变小啦', 'Smaller!'), 1.1);
       return;
@@ -5680,6 +7412,7 @@ class Pet {
     if (e.type === 'down') {
       if (liveLayers.has(this.name)) layerZ.set(this.name, ++zSerial);
       if (this.stackRider) ensureStackZ(this.stackRoot());
+      if (this.inOnsen && onsenActive) ensureOnsenZ();
       this.grab = { x: e.x, y: e.y, start: now, travel: 0, curX: e.x, curY: e.y, shakeX: e.x,
         vxSmooth: 0, vySmooth: 0, swingDeg: 0, swingVel: 0, towerSway: 0, towerVel: 0, towerLift: 0,
         lastFollowAt: now, lastMoveAt: now, lastFollowX: e.x, lastFollowY: e.y, nextOrangeFlingAt: 0, nextPeelAt: 0,
@@ -5690,6 +7423,16 @@ class Pet {
       this.shakeLog.length = 0;
     }
     if (e.type === 'move' && this.grab) {
+      if (e.over && screensById.has(e.over.screen) && on('multiscreen')) {
+        const targetScr = normScr(e.over.screen);
+        if (!screenOf(targetScr).full && targetScr !== this.scr) {
+          this.scr = targetScr;
+          if (this.grab.carryTower && this.stackRider) {
+            for (const m of this.tower()) m.scr = targetScr;
+          }
+          e = { ...e, x: e.over.x, y: e.over.y };
+        }
+      }
       const g = this.grab, radius = Math.hypot(e.x - g.x, e.y - g.y);
       g.maxRadius = Math.max(g.maxRadius, radius);
       if (g.maxRadius <= 14) g.travel += Math.hypot(e.x - g.curX, e.y - g.curY);
@@ -5713,6 +7456,14 @@ class Pet {
           }
         }
         this.detachHost();
+        const wasInOnsen = this.inOnsen;
+        this.inOnsen = false;
+        this.onsenEntering = false;
+        if (wasInOnsen && onsenActive && onsenPool) {
+          spawnFx('splash', this.x, onsenPool.y - onsenPool.waterH, { dir: this.face, scr: this.scr });
+          playSfx('splash', 0.16);
+          rebalanceOnsenBathers(true);
+        }
         if (g.carryTower) {
           for (let up = this.stackRider; up; up = up.stackRider) {
             up.userMoved = false; up.hoverStart = 0; up.lastDodge = now;
@@ -5752,6 +7503,16 @@ class Pet {
       }
     }
     if (e.type === 'up' && (e.button ?? 0) === 0 && this.grab) {
+      if (e.over && screensById.has(e.over.screen) && on('multiscreen')) {
+        const targetScr = normScr(e.over.screen);
+        if (!screenOf(targetScr).full && targetScr !== this.scr) {
+          this.scr = targetScr;
+          if (this.grab.carryTower && this.stackRider) {
+            for (const m of this.tower()) m.scr = targetScr;
+          }
+          e = { ...e, x: e.over.x, y: e.over.y };
+        }
+      }
       if (this.mode !== 'held') this.rub();
       // 最后一次 move 可能被宿主节流，松手仍沿用起拖插值。
       this.grab.curX = e.x; this.grab.curY = e.y;
@@ -5759,7 +7520,9 @@ class Pet {
       const g = this.grab;
       if (this.mode !== 'held') {
         this.grab = null;
-        return g.rubbing ? undefined : this.pat();
+        const res = g.rubbing ? undefined : this.pat();
+        if (this.inOnsen && onsenActive) ensureOnsenZ();
+        return res;
       }
       this.places = spots(space, this.fullK, this.userMoved);
       const P = phys();
@@ -5767,6 +7530,13 @@ class Pet {
       const speed = Math.hypot(vx, vy);
       if (g.carryTower && this.stackRider) {
         const subTower = this.tower();
+        if (speed < 780 && isOverOnsenPool(this, e.x, e.y)) {
+          stackPreview(null);
+          this.grab = null;
+          this.tilt = 0;
+          enterOnsenBath(this, e.x, L('全员下饺子泡汤咯 ♨', 'Everyone into the hot spring ♨'));
+          return;
+        }
         const host = speed < 860 && stackPreview(this, e.x, e.y);
         stackPreview(null);
         if (host && host.stackDepth() + 1 + subTower.length <= 5 && this.attachToStack(host, true)) return;
@@ -5779,6 +7549,12 @@ class Pet {
       }
       this.grab = null;
       this.tilt = 0;
+      // 拖进正在营业的温泉木桶松手：优先并排入桶泡汤，绝不被叠罗汉劫持！
+      if (speed < 780 && isOverOnsenPool(this, e.x, e.y)) {
+        stackPreview(null);
+        enterOnsenBath(this, e.x, L('扑通！泡进暖汤里咯 ♨', 'Plop! Cozy in the hot spring ♨'));
+        return;
+      }
       const host = stackPreview(this, e.x, e.y);
       stackPreview(null);
       if (host && speed < 980 && this.attachToStack(host, true)) return;
@@ -5829,8 +7605,33 @@ class Pet {
     if (ps > 0 && dtPat > 0.22) this.squash(1 + ps, 1 - ps, true);
     this.then = null;
     const attached = this.mode === 'stack' || this.mode === 'wallcling';
+    // 泡汤专属抚拍/戏水分支前置：屏蔽睡觉翻滚、双击后空翻与五连点翻肚皮，全程安稳留在桶内
+    if (this.inOnsen && onsenActive && !attached) {
+      if (this.act === 'sleep') {
+        playSfx('pop', 0.20);
+        if (on('creative')) spawnFx('bubble_pop', this.x + this.face * this.half * 0.65, this.y - this.headH * 0.62, { scr: this.scr });
+        this.play(['shake'], ['sit', rand(8, 13)]);
+        this.say(pickLine('onsen_wake', [L('唔…泡着泡着差点睡着啦 ♨', 'Mmm... almost nodded off in the tub ♨'), L('啪！热水泡泡破掉咯～', 'Pop! Warm bath bubble burst~')]), 1.7, 'happy');
+        return;
+      }
+      this.squash(1.06, 0.94, true);
+      if (this.patCount >= 2 && on('creative')) {
+        playSfx('splash', 0.18);
+        spawnFx('splash', this.x, onsenPool ? onsenPool.y - onsenPool.waterH : this.y - 8, { dir: this.face, scr: this.scr });
+        if (this.patCount >= 3) spawnFx('love', this.x, this.y - this.headH, { combo: this.patCount, scr: this.scr });
+        this.play(['glad', 0.95], ['sit', rand(8, 13)]);
+        this.say(pickLine('onsen_splash', [L('哗啦～温泉戏水真开心 ♨', 'Splash~ tub play is the best ♨'), L('暖呼呼的冒泡泡啦 ♥', 'Toasty & bubbly vibes ♥')]), 1.6, 'happy');
+      } else {
+        playSfx('boop', 0.18);
+        if (this.mode === 'rest' && this.act === 'glad') this.until = Math.max(this.until, now + 0.9);
+        else this.play(['glad', 0.9], ['sit', rand(8, 13)]);
+        this.say(pickLine('onsen_pat', [L('泡着好舒服，轻点挠～', 'So cozy in here, easy pats~'), L('暖呼呼的真惬意 ♨', 'Toasty & relaxed ♨')]), 1.6, 'happy');
+      }
+      return;
+    }
     if (this.act === 'sleep' && !attached) {
-      if (on('creative')) spawnFx('bubble_pop', this.x + this.face * this.half * 0.72, this.y - this.headH * 0.62);
+      playSfx('pop', 0.22);
+      if (on('creative')) spawnFx('bubble_pop', this.x + this.face * this.half * 0.72, this.y - this.headH * 0.62, { scr: this.scr });
       this.play(['shake'], ['idle', 1.2]);
       this.say(pickLine('wake_bubble', [L('啪！大橘子美梦泡破啦…', 'Pop! My giant orange dream bubble...'), L('唔…刚梦到温泉橘子山…', 'Mmm... dreamed of hot-spring oranges...')]));
       return;
@@ -5952,10 +7753,12 @@ class Pet {
       this.play(['glad', 1.05], ['idle', 1.2]);
     }
     if (this.patCount >= 3 && on('creative')) {
+      playSfx('chirp', 0.22);
       if (this.patCount === 3) triggerMexicanWave(this);
-      if (this.patCount === 3 || this.patCount % 3 === 0) spawnFx('love', this.x, this.y - this.headH, { combo: this.patCount });
+      if (this.patCount === 3 || this.patCount % 3 === 0) spawnFx('love', this.x, this.y - this.headH, { combo: this.patCount, scr: this.scr });
       this.say(pickLine('pat_combo', [L('呼噜呼噜好开心 ♪', 'Happy purr purr ♪'), L('贴贴！心情 +100 ♥', 'Pets! Mood +100 ♥'), L('再多摸会儿我也不会走～', 'More pets~ staying right here')]), 1.8, 'happy');
     } else {
+      playSfx('boop', 0.20);
       this.say(pickLine('pat_once', [L('贴贴！心情 +1', 'Pets! Mood +1'), L('摸头杀最受用啦', 'Head pats are the best'), L('尾巴都要摇起来啦～', 'Happy capy noises~'), L('再摸一下也不是不行～', 'One more pat is fine~')]), 1.6, 'happy');
     }
   }
@@ -6011,12 +7814,14 @@ let timer = 0;
 function loop() {
   clearTimeout(timer);
   now = time();
-  const paused = !space || space.full || space.saver || space.idle;
+  const hideAll = !space || space.full;
+  const paused = hideAll || space.saver || space.idle;
   if (paused) {
-    if (fxBursts.length) clearAllFx();
+    if (fxBursts.length) clearAllFx(!hideAll && onsenActive && !!onsenPool);
     if (toys.length) clearAllToys();
     formation = null;
   }
+  if (!hideAll && onsenActive && onsenPool) ensureOnsenLayers();
   let heldToy = null, heldPet = null, next = Infinity;
   if (!paused) for (let i = 0; i < toys.length; i++) {
     if (toys[i].grab) { heldToy = toys[i]; break; }
@@ -6026,12 +7831,14 @@ function loop() {
   updateCatchers();
   for (let i = 0; i < pets.length; i++) {
     const p = pets[i];
-    if (!heldPet && p.mode === 'held') {
-      heldPet = p;
-      heldPet.followGrab();
-      stackPreview(heldPet);
-    }
-    p.tick();
+    withScreen(p.scr, () => {
+      if (!heldPet && p.mode === 'held') {
+        heldPet = p;
+        heldPet.followGrab();
+        stackPreview(heldPet);
+      }
+      p.tick();
+    });
     if (p.next < next) next = p.next;
   }
   if (heldToy && on('creative')) {
@@ -6089,11 +7896,13 @@ const wake = () => { for (const p of pets) p.next = 0; loop(); };
 function settlePets(zone = 'free', except = null) {
   for (const p of pets) {
     if (p === except || p.grab || p.stackRoot().grab?.carryTower || p.stackRoot().towerFall) continue;
-    p.settle();
-    if (zone === 'free' || p.userMoved || p.mode === 'gone') continue;
-    if (p.mode === 'walk' || p.mode === 'rest') p.then = null;
-    if ((p.trip?.p.at ?? petZone(p)) !== zone) p.send(zone, true);
-    p.next = 0;
+    withScreen(p.scr, () => {
+      p.settle();
+      if (zone === 'free' || p.userMoved || p.mode === 'gone') return;
+      if (p.mode === 'walk' || p.mode === 'rest') p.then = null;
+      if ((p.trip?.p.at ?? petZone(p)) !== zone) p.send(zone, true);
+      p.next = 0;
+    });
   }
 }
 
@@ -6101,12 +7910,13 @@ function settlePets(zone = 'free', except = null) {
 let formation = null;
 const bySize = (a, b) => b.fullK - a.fullK || a.i - b.i;
 const inFormation = p => formation?.crew.includes(p);
-const readyForStack = p => !p.grab && !p.userMoved && !p.removed
+const readyForStack = p => !p.grab && !p.userMoved && !p.removed && !(p.inOnsen && onsenActive) && !(p.onsenEntering && onsenActive)
   && (p.mode === 'stack' || p.mode === 'wallcling' || (p.here && (p.mode === 'rest' || p.mode === 'walk')));
 
 function startTrain(pet, q) {
   if (formation || !['floor', 'dock'].includes(q.at) || q.r - q.l <= 420 || toys.length) return false;
-  const crew = pets.filter(p => p.mode === 'rest' && p.at === pet.at && p.here && inside(q, p.x)
+  const crew = pets.filter(p => sameScr(p, pet) && p.mode === 'rest' && p.at === pet.at && p.here && inside(q, p.x)
+    && !(p.inOnsen && onsenActive) && !(p.onsenEntering && onsenActive)
     && !p.grab && !p.stackRider && !p.then && !p.followTarget && ['idle', 'sit'].includes(p.act)).sort(bySize);
   if (crew.length < 2 || !crew.includes(pet)) return false;
   const leader = crew[0], rail = leader.here;
@@ -6126,11 +7936,12 @@ function startTrain(pet, q) {
 function stackPreview(rider, cursorX = rider?.grab?.curX, cursorY = rider?.grab?.curY) {
   let best = null, dist = Infinity;
   if (rider && on('creative')) for (const root of pets) {
-    if (root.stackHost || root === rider || (root.at === 'wall' ? root.mode !== 'wallcling' : root.mode !== 'rest')) continue;
+    if (root.stackHost || root === rider || !sameScr(root, rider) || (root.at === 'wall' ? root.mode !== 'wallcling' : root.mode !== 'rest')) continue;
     const top = towerTop(root);
     if (!rider.fitsStack(top)) continue;
     const seat = stackSeat(top, rider, rider.seat), dx = rider.x - seat.x, dy = rider.y - seat.y;
     const wall = root.at === 'wall', barHang = isBarHangRoot(root);
+    const rootSc = screenOf(root.scr) || space;
     let score = Infinity;
     if (wall) {
       if (Math.abs(dx) <= 78 && Math.abs(dy) <= Math.max(top.half + rider.half * 0.85, 62)) score = Math.hypot(dx, dy);
@@ -6144,7 +7955,7 @@ function stackPreview(rider, cursorX = rider?.grab?.curX, cursorY = rider?.grab?
     } else if (barHang) {
       if (Math.abs(dx) <= Math.max(top.half + rider.half * 0.9, 58) && dy >= -60 && dy <= 76) score = Math.hypot(dx, dy);
       if (Number.isFinite(cursorX) && Number.isFinite(cursorY)) {
-        if (Math.abs(cursorX - root.x) <= Math.max(top.half * 1.6, 56) && cursorY >= space.bar.y && cursorY <= seat.y + 48) {
+        if (Math.abs(cursorX - root.x) <= Math.max(top.half * 1.6, 56) && cursorY >= (rootSc.bar?.y ?? 0) && cursorY <= seat.y + 48) {
           score = Math.min(score, Math.hypot(cursorX - seat.x, cursorY - seat.y));
         }
       }
@@ -6218,97 +8029,116 @@ function shuffleTower(root) {
 
 function startFormation(crew, toy = null, target = null, manual = false, orderMode = 'auto') {
   if (formation || crew.length < 2 || pets.some(p => p.trip?.stackTarget)) return false;
-  const resolvedMode = toy ? 'sorted' : (orderMode === 'auto'
-    ? (!on('creative') ? 'sorted' : (() => { const u = Math.random(); return u < 0.36 ? 'sorted' : u < 0.74 ? 'random' : 'topheavy'; })())
-    : orderMode);
-  if (resolvedMode === 'topheavy') {
-    crew.sort((a, b) => a.fullK - b.fullK || a.i - b.i);
-  } else if (resolvedMode === 'random') {
-    for (let i = crew.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [crew[i], crew[j]] = [crew[j], crew[i]];
+  const scr = normScr((toy ?? crew[0])?.scr);
+  crew = crew.filter(p => normScr(p.scr) === scr);
+  if (crew.length < 2) return false;
+  return withScreen(scr, () => {
+    const resolvedMode = toy ? 'sorted' : (orderMode === 'auto'
+      ? (!on('creative') ? 'sorted' : (() => { const u = Math.random(); return u < 0.36 ? 'sorted' : u < 0.74 ? 'random' : 'topheavy'; })())
+      : orderMode);
+    if (resolvedMode === 'topheavy') {
+      crew.sort((a, b) => a.fullK - b.fullK || a.i - b.i);
+    } else if (resolvedMode === 'random') {
+      for (let i = crew.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [crew[i], crew[j]] = [crew[j], crew[i]];
+      }
+      const isDesc = crew.every((p, idx) => idx === 0 || crew[idx - 1].fullK >= p.fullK);
+      const hasVariety = crew.some(p => Math.abs(p.fullK - crew[0].fullK) > 0.03);
+      if (isDesc && hasVariety) [crew[0], crew[crew.length - 1]] = [crew[crew.length - 1], crew[0]];
+    } else {
+      crew.sort(bySize);
     }
-    const isDesc = crew.every((p, idx) => idx === 0 || crew[idx - 1].fullK >= p.fullK);
-    const hasVariety = crew.some(p => Math.abs(p.fullK - crew[0].fullK) > 0.03);
-    if (isDesc && hasVariety) [crew[0], crew[crew.length - 1]] = [crew[crew.length - 1], crew[0]];
-  } else {
-    crew.sort(bySize);
-  }
-  const base = crew[0], here = base.here, pinned = pinZone();
-  // 支持在侧壁或顶栏直接就地集结叠罗汉
-  if (!toy && !target && (pinned === 'wall' || (crew.every(p => p.onWall) && base.mode === 'wallcling'))) {
-    const wallHost = crew.find(p => p.mode === 'wallcling') ?? base;
-    const ordered = [wallHost, ...crew.filter(p => p !== wallHost)];
-    const dir = wallHost.mode === 'wallcling' ? wallHost.wallDir : (wallHost.x < space.w / 2 ? -1 : 1);
-    const y = clamp(wallHost.mode === 'wallcling' ? wallHost.y : (barBottom(space) + floorY(space)) * 0.45,
-      barBottom(space) + wallHost.half + 24, floorY(space) - wallHost.half - 24);
-    for (const p of ordered) if ((p.stackHost && !ordered.includes(p.stackHost)) || (p.stackRider && !ordered.includes(p.stackRider))) return false;
+    const base = crew[0], here = base.here, pinned = pinZone();
+    // 支持在侧壁或顶栏直接就地集结叠罗汉
+    if (!toy && !target && (pinned === 'wall' || (crew.every(p => p.onWall) && base.mode === 'wallcling'))) {
+      const wallHost = crew.find(p => p.mode === 'wallcling') ?? base;
+      const ordered = [wallHost, ...crew.filter(p => p !== wallHost)];
+      const dir = wallHost.mode === 'wallcling' ? wallHost.wallDir : (wallHost.x < space.w / 2 ? -1 : 1);
+      const y = clamp(wallHost.mode === 'wallcling' ? wallHost.y : (barBottom(space) + floorY(space)) * 0.45,
+        barBottom(space) + wallHost.half + 24, floorY(space) - wallHost.half - 24);
+      for (const p of ordered) if ((p.stackHost && !ordered.includes(p.stackHost)) || (p.stackRider && !ordered.includes(p.stackRider))) return false;
+      let keep = 0;
+      if (!wallHost.stackHost && wallHost.mode === 'wallcling') {
+        keep = 1;
+        while (keep < ordered.length && ordered[keep].stackHost === ordered[keep - 1]) keep++;
+      }
+      formation = { scr, crew: ordered, toy: null, manual, x: dir < 0 ? 0 : space.w, y, wallDir: dir, at: 'wall', id: dir < 0 ? 'L' : 'R', deadline: now + 26 };
+      for (const p of ordered.slice(keep)) p.detachHost();
+      for (const p of ordered) {
+        p.then = p.meet = p.chaseToy = p.followTarget = p.lureToy = null;
+        p.trainUntil = p.rollUntil = 0; p.next = 0;
+      }
+      if (wallHost.mode !== 'wallcling') wallHost.hopToWall(dir, y);
+      wallHost.say(L('墙上集合叠罗汉！', 'Wall-stack assemble!'), 1.8);
+      return true;
+    }
+    const wantBar = !toy && !target && (pinned === 'bar' || crew.every(p => p.at === 'bar'));
+    const support = target ?? (wantBar
+      ? (here?.at === 'bar' ? here : base.places.find(q => q.at === 'bar'))
+      : (here && here.at !== 'bar' ? here : base.places.find(q => q.at === 'floor' || q.at === 'dock')));
+    if (!support) return false;
+    if (resolvedMode !== 'sorted' && !fitsTowerAt(crew, support.y, support.at)) crew.sort(bySize);
+    const topHeavyBase = crew.some((p, idx) => idx > 0 && p.fullK > crew[0].fullK * 1.05);
+    const x = clamp(toy?.x ?? crew[0].x, support.l, support.r);
+    // 已有塔只保留顺序正确且不用移动的前缀，其余从当前位置自然跳下再排队。
     let keep = 0;
-    if (!wallHost.stackHost && wallHost.mode === 'wallcling') {
+    if (!crew[0].stackHost && crew[0].here === support && Math.abs(x - crew[0].x) < 6) {
       keep = 1;
-      while (keep < ordered.length && ordered[keep].stackHost === ordered[keep - 1]) keep++;
+      while (keep < crew.length && crew[keep].stackHost === crew[keep - 1]) keep++;
     }
-    formation = { crew: ordered, toy: null, manual, x: dir < 0 ? 0 : space.w, y, wallDir: dir, at: 'wall', id: dir < 0 ? 'L' : 'R', deadline: now + 26 };
-    for (const p of ordered.slice(keep)) p.detachHost();
-    for (const p of ordered) {
+    for (const p of crew) if ((p.stackHost && !crew.includes(p.stackHost)) || (p.stackRider && !crew.includes(p.stackRider))) return false;
+    // 小只按体型限速后，宽屏集结预留最远一只跑到塔旁的时间。
+    const approachTime = Math.max(...crew.map(p => Math.abs(p.x - x) / (245 * p.fullK)));
+    formation = { scr, crew, toy, manual, x, at: support.at, id: support.id, deadline: now + Math.max(24, approachTime + 10) };
+    for (const p of crew.slice(keep)) p.detachHost();
+    for (const p of crew) {
       p.then = p.meet = p.chaseToy = p.followTarget = p.lureToy = null;
       p.trainUntil = p.rollUntil = 0; p.next = 0;
+      if (p.mode === 'stack' && !p.stackHost) {
+        const q = p.places.find(q => q.at === support.at && q.id === support.id) ?? p.nearest(true);
+        if (q) p.go(q, x + p.face * p.half * 2, false, false, true);
+        else p.tumble();
+      } else if (p.mode === 'rest' || p.mode === 'walk') p.play(['sit', 5]);
     }
-    if (wallHost.mode !== 'wallcling') wallHost.hopToWall(dir, y);
-    wallHost.say(L('墙上集合叠罗汉！', 'Wall-stack assemble!'), 1.8);
+    if (toy) toy.grab.anchorX = toy.x;
+    crew[0].say(support.at === 'bar'
+      ? L('顶栏挂串集合啦！', 'Top-bar hang chain!')
+      : topHeavyBase
+        ? pickLine('form_tiny_base', [L('今天换小个子挑战当底座！', 'Tiny base challenge today!'), L('大块头站上面？我先扎个马步！', 'Big bro on top? Bracing my legs!')])
+        : pickLine('form_base', [L('我当底座！', "I'll be the base!"), L('快叠上来！', 'Climb aboard!'), L('稳如老狗，快上来！', 'Rock solid, hop on!')]), 1.8);
     return true;
-  }
-  const wantBar = !toy && !target && (pinned === 'bar' || crew.every(p => p.at === 'bar'));
-  const support = target ?? (wantBar
-    ? (here?.at === 'bar' ? here : base.places.find(q => q.at === 'bar'))
-    : (here && here.at !== 'bar' ? here : base.places.find(q => q.at === 'floor' || q.at === 'dock')));
-  if (!support) return false;
-  if (resolvedMode !== 'sorted' && !fitsTowerAt(crew, support.y, support.at)) crew.sort(bySize);
-  const topHeavyBase = crew.some((p, idx) => idx > 0 && p.fullK > crew[0].fullK * 1.05);
-  const x = clamp(toy?.x ?? crew[0].x, support.l, support.r);
-  // 已有塔只保留顺序正确且不用移动的前缀，其余从当前位置自然跳下再排队。
-  let keep = 0;
-  if (!crew[0].stackHost && crew[0].here === support && Math.abs(x - crew[0].x) < 6) {
-    keep = 1;
-    while (keep < crew.length && crew[keep].stackHost === crew[keep - 1]) keep++;
-  }
-  for (const p of crew) if ((p.stackHost && !crew.includes(p.stackHost)) || (p.stackRider && !crew.includes(p.stackRider))) return false;
-  // 小只按体型限速后，宽屏集结预留最远一只跑到塔旁的时间。
-  const approachTime = Math.max(...crew.map(p => Math.abs(p.x - x) / (245 * p.fullK)));
-  formation = { crew, toy, manual, x, at: support.at, id: support.id, deadline: now + Math.max(24, approachTime + 10) };
-  for (const p of crew.slice(keep)) p.detachHost();
-  for (const p of crew) {
-    p.then = p.meet = p.chaseToy = p.followTarget = p.lureToy = null;
-    p.trainUntil = p.rollUntil = 0; p.next = 0;
-    if (p.mode === 'stack' && !p.stackHost) {
-      const q = p.places.find(q => q.at === support.at && q.id === support.id) ?? p.nearest(true);
-      if (q) p.go(q, x + p.face * p.half * 2, false, false, true);
-      else p.tumble();
-    } else if (p.mode === 'rest' || p.mode === 'walk') p.play(['sit', 5]);
-  }
-  if (toy) toy.grab.anchorX = toy.x;
-  crew[0].say(support.at === 'bar'
-    ? L('顶栏挂串集合啦！', 'Top-bar hang chain!')
-    : topHeavyBase
-      ? pickLine('form_tiny_base', [L('今天换小个子挑战当底座！', 'Tiny base challenge today!'), L('大块头站上面？我先扎个马步！', 'Big bro on top? Bracing my legs!')])
-      : pickLine('form_base', [L('我当底座！', "I'll be the base!"), L('快叠上来！', 'Climb aboard!'), L('稳如老狗，快上来！', 'Rock solid, hop on!')]), 1.8);
-  return true;
+  });
 }
 
 function stackAll() {
   if (!space || space.full) return;
+  if (onsenActive) stopOnsenMode(false);
   if (pets.length < 2) return pets[0]?.say(L('至少养两只才能叠哦', 'Need 2+ capys to stack'));
   if (pets.some(p => p.grab || p.trip?.stackTarget)) return;
-  const base = pets.find(p => !p.stackHost && p.stackRider);
-  if (base && base.tower().length === pets.length) {
+  const groups = new Map();
+  for (const p of pets) {
+    if (p.mode === 'gone') continue;
+    const k = normScr(p.scr);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(p);
+  }
+  const pickedScr = picked ? normScr(picked.scr) : '';
+  let targetPets = groups.get(pickedScr);
+  if (!targetPets || targetPets.length < 2) {
+    targetPets = [...groups.values()].sort((a, b) => b.length - a.length)[0] ?? [];
+  }
+  if (targetPets.length < 2) return (picked ?? pets[0])?.say(L('至少两只在同一个屏幕才能叠哦', 'Need 2+ capys on the same screen to stack'));
+  const base = targetPets.find(p => !p.stackHost && p.stackRider);
+  if (base && base.tower().length === targetPets.length) {
     formation = null;
     base.scatterRiders();
     // 一键解散时同伴在主动下塔，别让先落地的成员马上把队友接回头顶。
-    for (const p of pets) if (p !== base) p.disbanding = true;
+    for (const p of targetPets) if (p !== base) p.disbanding = true;
     base.say(L('解散啦！', 'Break time!'));
     return;
   }
-  startFormation(pets.filter(readyForStack), null, null, true);
+  startFormation(targetPets.filter(readyForStack), null, null, true);
 }
 
 // 走向同一段支撑面上的目标。需要跨段先跳，下一次由实际落点继续判断。
@@ -6332,58 +8162,61 @@ function approach(p, q, x) {
 
 function stepFormation() {
   if (!formation) return;
+  const formScr = normScr(formation.scr);
   const { crew, at, id, toy, deadline } = formation, base = crew[0];
   if (now > deadline || space.full || space.saver || space.idle || (toy && !toy.grab) || base.stackHost
-      || crew.some(p => p.removed || p.grab || p.userMoved || (!readyForStack(p) && p.mode !== 'hop' && p.mode !== 'wallclimb'))) {
+      || crew.some(p => normScr(p.scr) !== formScr || p.removed || p.grab || p.userMoved || (!readyForStack(p) && p.mode !== 'hop' && p.mode !== 'wallclimb'))) {
     formation = null;
     return;
   }
-  if (at === 'wall') {
-    const settled = base.mode === 'wallcling';
-    if (!settled) {
-      if (base.mode !== 'hop' && base.mode !== 'wallclimb') base.hopToWall(formation.wallDir, formation.y);
+  withScreen(formScr, () => {
+    if (at === 'wall') {
+      const settled = base.mode === 'wallcling';
+      if (!settled) {
+        if (base.mode !== 'hop' && base.mode !== 'wallclimb') base.hopToWall(formation.wallDir, formation.y);
+        return;
+      }
+      const tower = base.tower(), top = tower[tower.length - 1];
+      if (tower.some((p, i) => p !== crew[i]) || tower.length >= crew.length
+          || crew.slice(tower.length).some(p => p.stackHost || p.stackRider)) { formation = null; return; }
+      const next = crew[tower.length];
+      if (next.mode === 'hop' || next.mode === 'wallclimb') return;
+      if (!next.tryStack(top, formation.manual)) {
+        top.say(L('再伸出去就要碰到对面啦', 'Too wide for the wall!'), 1.4);
+        formation = null;
+      }
       return;
     }
+    const q = base.places.find(p => p.at === at && p.id === id && inside(p, formation.x, 3));
+    if (!q) { formation = null; return; }
+    if (toy && !base.stackRider && !crew.some(p => p.trip?.stackTarget)) formation.x = clamp(toy.x, q.l, q.r);
+    const x = formation.x;
+    const settled = base.stackRider || approach(base, q, x);
+    if (settled && base.act !== 'sit' && base.act !== 'eat') base.play(['sit', 6]);
     const tower = base.tower(), top = tower[tower.length - 1];
     if (tower.some((p, i) => p !== crew[i]) || tower.length >= crew.length
-        || crew.slice(tower.length).some(p => p.stackHost || p.stackRider)) { formation = null; return; }
+        || crew.slice(tower.length).some(p => p.stackHost || p.stackRider)) {
+      formation = null;
+      return;
+    }
+    // 等候的同伴同时靠近，避免远处的最后一只独自跑过整片屏幕。
+    if (at !== 'bar') for (let i = tower.length; i < crew.length; i++) {
+      const p = crew[i];
+      if (p.mode === 'hop') continue;
+      const platform = p.places.find(s => s.at === at && s.id === id && inside(s, x, p.half));
+      if (!platform) continue;
+      const dx = p.x - x;
+      if (p.here !== platform || Math.abs(dx) > 240) {
+        approach(p, platform, x + (Math.sign(dx) || 1) * (80 + i * 22));
+      }
+    }
     const next = crew[tower.length];
-    if (next.mode === 'hop' || next.mode === 'wallclimb') return;
+    if (!settled || next.mode === 'hop' || (at !== 'bar' && Math.abs(next.x - x) > 280)) return;
     if (!next.tryStack(top, formation.manual)) {
-      top.say(L('再伸出去就要碰到对面啦', 'Too wide for the wall!'), 1.4);
+      top.say(L('再高就顶到啦', 'No more headroom!'), 1.4);
       formation = null;
     }
-    return;
-  }
-  const q = base.places.find(p => p.at === at && p.id === id && inside(p, formation.x, 3));
-  if (!q) { formation = null; return; }
-  if (toy && !base.stackRider && !crew.some(p => p.trip?.stackTarget)) formation.x = clamp(toy.x, q.l, q.r);
-  const x = formation.x;
-  const settled = base.stackRider || approach(base, q, x);
-  if (settled && base.act !== 'sit' && base.act !== 'eat') base.play(['sit', 6]);
-  const tower = base.tower(), top = tower[tower.length - 1];
-  if (tower.some((p, i) => p !== crew[i]) || tower.length >= crew.length
-      || crew.slice(tower.length).some(p => p.stackHost || p.stackRider)) {
-    formation = null;
-    return;
-  }
-  // 等候的同伴同时靠近，避免远处的最后一只独自跑过整片屏幕。
-  if (at !== 'bar') for (let i = tower.length; i < crew.length; i++) {
-    const p = crew[i];
-    if (p.mode === 'hop') continue;
-    const platform = p.places.find(s => s.at === at && s.id === id && inside(s, x, p.half));
-    if (!platform) continue;
-    const dx = p.x - x;
-    if (p.here !== platform || Math.abs(dx) > 240) {
-      approach(p, platform, x + (Math.sign(dx) || 1) * (80 + i * 22));
-    }
-  }
-  const next = crew[tower.length];
-  if (!settled || next.mode === 'hop' || (at !== 'bar' && Math.abs(next.x - x) > 280)) return;
-  if (!next.tryStack(top, formation.manual)) {
-    top.say(L('再高就顶到啦', 'No more headroom!'), 1.4);
-    formation = null;
-  }
+  });
 }
 
 function endLure(toy) {
@@ -6398,7 +8231,7 @@ function endLure(toy) {
 function wearOrange(toy) {
   let best = null, distance = Infinity;
   for (const p of pets) {
-    if (p.grab || p.mode === 'gone' || p.mode === 'held') continue;
+    if (p.grab || !sameScr(p, toy) || p.mode === 'gone' || p.mode === 'held') continue;
     const h = p.headPos(), head = Math.hypot(toy.x - h.x, toy.y - h.y);
     const d = p.stackRider ? Math.min(head, mouthDistance(p, toy)) : head;
     if (d < (p.stackRider ? 48 : 46) * p.k + toy.r && d < distance) { best = p; distance = d; }
@@ -6538,7 +8371,8 @@ function findChimney(x, y, k) {
 /** 水豚墨西哥人浪广播操（同平面空闲水豚错峰 Q 弹蹲起 + 音符） */
 function triggerMexicanWave(origin, auto = false) {
   if (!origin || !on('creative') || !space || space.full || space.saver || space.idle) return false;
-  const line = pets.filter(p => !p.removed && !p.grab && !p.stackHost && !p.stackRider
+  const line = pets.filter(p => sameScr(p, origin) && !p.removed && !p.grab && !p.stackHost && !p.stackRider
+    && !(p.inOnsen && onsenActive) && !(p.onsenEntering && onsenActive)
     && p.mode === 'rest' && p.act !== 'sleep' && p.act !== 'eat'
     && p.at === origin.at && p.id === origin.id && Math.abs(p.y - origin.y) < 4
     && Math.abs(p.x - origin.x) <= 440);
@@ -6552,7 +8386,7 @@ function triggerMexicanWave(origin, auto = false) {
     if (p !== origin && !p.then && !inFormation(p)) p.play(['glad', 0.85], ['idle', 1.2]);
   }
   const tail = line[line.length - 1];
-  spawnFx('love', tail.x, tail.y - tail.headH, { combo: 4 });
+  withScreen(origin.scr, () => spawnFx('love', tail.x, tail.y - tail.headH, { combo: 4 }));
   if (auto) origin.say(L('一二三～水豚人浪走起 ♪', '1-2-3~ Capy Mexican wave ♪'), 1.8, 'happy');
   return true;
 }
@@ -6560,96 +8394,100 @@ function triggerMexicanWave(origin, auto = false) {
 function catchLure(toy) {
   if (!toy.grab || now - toy.grab.holdStart <= 0.25) return;
   const lureRoot = formation?.toy === toy ? formation.crew[0] : toy.grab.base;
-  for (const p of pets) {
-    if (p.grab || p.mode === 'gone' || p.mode === 'held' || p.mode === 'warp') continue;
-    // 仅允许主动蹦跳够橘子、逗引搭起罗汉塔、或顶栏悬垂吊塔最底端水豚（猴子捞橘子）在空中叼走。
-    const leaping = p.mode === 'hop' && (p.lureToy === toy || p.trip?.stackTarget);
-    const stackedForLure = lureRoot && p.stackRoot() === lureRoot && (p.mode === 'stack' || p.stackRider);
-    const barHangTip = p.mode === 'stack' && !p.stackRider && isBarHangRoot(p.stackRoot());
-    if (!leaping && !stackedForLure && !barHangTip) continue;
-    const h = p.headPos(orangeHead), mouth = mouthDistance(p, toy);
-    if (Math.min(mouth, Math.hypot(toy.x - h.x, toy.y - h.y)) < (barHangTip ? 44 : 34) * p.k + toy.r) {
-      eatOrange(p, toy, true);
-      if (barHangTip) p.say(L('猴子捞月捞到橘子啦 ♥', 'Monkey-chain snatched the orange ♥'), 1.7);
-      return;
+  withScreen(toy.scr, () => {
+    for (const p of pets) {
+      if (p.grab || !sameScr(p, toy) || p.mode === 'gone' || p.mode === 'held' || p.mode === 'warp') continue;
+      // 仅允许主动蹦跳够橘子、逗引搭起罗汉塔、或顶栏悬垂吊塔最底端水豚（猴子捞橘子）在空中叼走。
+      const leaping = p.mode === 'hop' && (p.lureToy === toy || p.trip?.stackTarget);
+      const stackedForLure = lureRoot && p.stackRoot() === lureRoot && (p.mode === 'stack' || p.stackRider);
+      const barHangTip = p.mode === 'stack' && !p.stackRider && isBarHangRoot(p.stackRoot());
+      if (!leaping && !stackedForLure && !barHangTip) continue;
+      const h = p.headPos(orangeHead), mouth = mouthDistance(p, toy);
+      if (Math.min(mouth, Math.hypot(toy.x - h.x, toy.y - h.y)) < (barHangTip ? 44 : 34) * p.k + toy.r) {
+        eatOrange(p, toy, true);
+        if (barHangTip) p.say(L('猴子捞月捞到橘子啦 ♥', 'Monkey-chain snatched the orange ♥'), 1.7);
+        return;
+      }
     }
-  }
+  });
 }
 
 function stepLure(toy) {
   const g = toy.grab;
   if (!on('creative') || !g || now - g.holdStart < 0.1) return;
-  if (g.anchorX != null && Math.abs(toy.x - g.anchorX) > 110) {
-    const base = formation?.toy === toy ? formation.crew[0] : g.base;
-    if (base && !base.removed && !base.grab) {
-      base.scatterRiders();
-      base.say(L('别挪呀！', "Don't move it!"), 1.4);
-    }
-    endLure(toy);
-    g.anchorX = g.base = g.highSince = null;
-    g.stillSince = now;
-  }
-  if (formation || g.anchorX != null) return;
-  // 已搭好的手动塔留给玩家投喂，避免在塔尖慢慢对准时又被召集拆塔。
-  const crew = g.crew;
-  crew.length = 0;
-  let jumping = false;
-  for (const p of pets) {
-    if (!(readyForStack(p) || (p.lureToy === toy && p.mode === 'hop' && !p.grab)) || p.stackProtected()
-        || p.at === 'bar' || p.onWall || p.act === 'sleep' || p.act === 'eat'
-        || (p.at === 'win' && Math.abs(p.x - toy.x) >= 460)) continue;
-    crew.push(p);
-    if (p.mode === 'hop') jumping = true;
-  }
-  crew.sort(bySize);
-  const base = crew[0], q = base?.toySpot(toy);
-  if (!q || (pinZone() !== 'free' && q.at !== pinZone())) return;
-  const height = q.y - toy.y;
-  const high = height >= 1.22 * base.headH && height <= 4.8 * base.headH;
-  if (!high) g.highSince = null;
-  else if (g.highSince == null) g.highSince = now;
-  if (high && crew.length >= 2 && (now - g.stillSince > 0.75 || now - g.highSince > 1.1)
-      && !jumping) {
-    if (startFormation(crew, toy, q)) { g.base = base; return; }
-  }
-  for (let i = 0; i < crew.length; i++) {
-    const p = crew[i];
-    const here = p.here;
-    if (!here || here.at !== q.at || !inside(here, toy.x, p.half) || p.stackRider) continue;
-    if (p.lureToy !== toy) {
-      p.lureSettled = false;
-      p.nextBounce = Math.max(p.nextBounce, now + rand(0.65, 1.15));
-    }
-    p.lureToy = toy;
-    p.then = p.chaseToy = p.meet = p.followTarget = null;
-    if (p.act === 'turn') continue; // 两段转身要完整播完，不能被下一帧的围观覆盖
-    // 离橘子最近的留在正下方，围观的同伴在两侧交错排开。
-    const offset = i ? (i % 2 ? 1 : -1) * (base.half + p.half) * Math.ceil(i / 2) : -p.half * 0.25;
-    const target = clamp(toy.x + offset, here.l, here.r), d = target - p.x;
-    p.lureSettled = Math.abs(d) <= (p.lureSettled ? 44 : 28);
-    const lookDx = p.lureSettled ? toy.x - p.x : d;
-    if (lookDx * p.face < (p.lureSettled ? -34 : 0)) {
-      if (p.mode === 'walk') p.play(['idle', 1]);
-      if (now - p.lastLureTurn >= 0.55) {
-        p.lastLureTurn = now;
-        p.turn(['idle', 1.2]);
-        p.next = 0;
+  withScreen(toy.scr, () => {
+    if (g.anchorX != null && Math.abs(toy.x - g.anchorX) > 110) {
+      const base = formation?.toy === toy ? formation.crew[0] : g.base;
+      if (base && !base.removed && !base.grab) {
+        base.scatterRiders();
+        base.say(L('别挪呀！', "Don't move it!"), 1.4);
       }
-      continue;
+      endLure(toy);
+      g.anchorX = g.base = g.highSince = null;
+      g.stillSince = now;
     }
-    if (!p.lureSettled) {
-      if (p.mode === 'walk' && p.act === 'run') p.goal = target;
-      else { p.walk(target, true); p.next = 0; }
-      continue;
+    if (formation || g.anchorX != null) return;
+    // 已搭好的手动塔留给玩家投喂，避免在塔尖慢慢对准时又被召集拆塔。
+    const crew = g.crew;
+    crew.length = 0;
+    let jumping = false;
+    for (const p of pets) {
+      if (!sameScr(p, toy) || !(readyForStack(p) || (p.lureToy === toy && p.mode === 'hop' && !p.grab)) || p.stackProtected()
+          || p.at === 'bar' || p.onWall || p.act === 'sleep' || p.act === 'eat'
+          || (p.at === 'win' && Math.abs(p.x - toy.x) >= 460)) continue;
+      crew.push(p);
+      if (p.mode === 'hop') jumping = true;
     }
-    if (p.mode === 'walk' || p.act !== 'idle') { p.play(['idle', 1]); p.next = 0; }
-    if (p.nextBounce <= now && !high) {
-      p.nextBounce = now + rand(1.9, 3.0);
-      const from = { x: p.x, y: p.y };
-      p.trip = { from, to: from, h: Math.min(20, p.headH * 0.26), p: here, k: p.k, t: now, dur: 0.46 };
-      p.mode = 'hop'; p.act = 'hop'; p.next = 0;
+    crew.sort(bySize);
+    const base = crew[0], q = base?.toySpot(toy);
+    if (!q || (pinZone() !== 'free' && q.at !== pinZone())) return;
+    const height = q.y - toy.y;
+    const high = height >= 1.22 * base.headH && height <= 4.8 * base.headH;
+    if (!high) g.highSince = null;
+    else if (g.highSince == null) g.highSince = now;
+    if (high && crew.length >= 2 && (now - g.stillSince > 0.75 || now - g.highSince > 1.1)
+        && !jumping) {
+      if (startFormation(crew, toy, q)) { g.base = base; return; }
     }
-  }
+    for (let i = 0; i < crew.length; i++) {
+      const p = crew[i];
+      const here = p.here;
+      if (!here || here.at !== q.at || !inside(here, toy.x, p.half) || p.stackRider) continue;
+      if (p.lureToy !== toy) {
+        p.lureSettled = false;
+        p.nextBounce = Math.max(p.nextBounce, now + rand(0.65, 1.15));
+      }
+      p.lureToy = toy;
+      p.then = p.chaseToy = p.meet = p.followTarget = null;
+      if (p.act === 'turn') continue; // 两段转身要完整播完，不能被下一帧的围观覆盖
+      // 离橘子最近的留在正下方，围观的同伴在两侧交错排开。
+      const offset = i ? (i % 2 ? 1 : -1) * (base.half + p.half) * Math.ceil(i / 2) : -p.half * 0.25;
+      const target = clamp(toy.x + offset, here.l, here.r), d = target - p.x;
+      p.lureSettled = Math.abs(d) <= (p.lureSettled ? 44 : 28);
+      const lookDx = p.lureSettled ? toy.x - p.x : d;
+      if (lookDx * p.face < (p.lureSettled ? -34 : 0)) {
+        if (p.mode === 'walk') p.play(['idle', 1]);
+        if (now - p.lastLureTurn >= 0.55) {
+          p.lastLureTurn = now;
+          p.turn(['idle', 1.2]);
+          p.next = 0;
+        }
+        continue;
+      }
+      if (!p.lureSettled) {
+        if (p.mode === 'walk' && p.act === 'run') p.goal = target;
+        else { p.walk(target, true); p.next = 0; }
+        continue;
+      }
+      if (p.mode === 'walk' || p.act !== 'idle') { p.play(['idle', 1]); p.next = 0; }
+      if (p.nextBounce <= now && !high) {
+        p.nextBounce = now + rand(1.9, 3.0);
+        const from = { x: p.x, y: p.y };
+        p.trip = { from, to: from, h: Math.min(20, p.headH * 0.26), p: here, k: p.k, t: now, dur: 0.46 };
+        p.mode = 'hop'; p.act = 'hop'; p.next = 0;
+      }
+    }
+  });
 }
 
 // ---------- 折纸飞机联动：只在对方发来消息后显示入口，不轮询、不创建图层 ----------
@@ -6736,7 +8574,8 @@ function planeGust(dir) {
 }
 
 function planeAudience(p) {
-  return p.mode === 'rest' && flatSurface(p.at) && !p.grab && !p.removed && !p.then && !p.lureToy
+  return p.mode === 'rest' && flatSurface(p.at) && !(p.inOnsen && onsenActive) && !(p.onsenEntering && onsenActive)
+    && !p.grab && !p.removed && !p.then && !p.lureToy
     && !inFormation(p) && p.act !== 'sleep' && p.act !== 'eat' && !p.rollUntil;
 }
 
@@ -6781,7 +8620,8 @@ function returnPlaneBall(x, y) {
 }
 
 function planeFree(p) {
-  return !p.removed && !p.grab && p.mode !== 'held' && p.mode !== 'gone'
+  return !p.removed && !p.grab && !(p.inOnsen && onsenActive) && !(p.onsenEntering && onsenActive)
+    && p.mode !== 'held' && p.mode !== 'gone'
     && !p.stackHost && !p.stackRider && !p.catchTarget && !p.lureToy && !inFormation(p)
     && (p.mode === 'rest' || p.mode === 'walk') && p.act !== 'sleep' && p.act !== 'eat' && !p.rollUntil;
 }
@@ -7025,14 +8865,20 @@ desk.on('layer', e => {
     capturedLayers.delete(e.name);
     if (caughtSlots.delete(e.name)) { setLayer(e.name, null); loop(); return; }
   }
+  if (onsenActive && onsenPool && e.name === onsenPool.frontSlot) {
+    if (e.type === 'down' && e.button === 0) capturedLayers.add(e.name);
+    withScreen(onsenPool.scr, () => onsenMouseEvent(e));
+    loop(); return;
+  }
   for (const toy of toys) if (toy.slot === e.name) {
     if (e.type === 'down' && e.button === 0) capturedLayers.add(e.name);
-    toyMouseEvent(toy, e); loop(); return;
+    withScreen(toy.scr, () => toyMouseEvent(toy, e));
+    loop(); return;
   }
   for (const p of pets) if (p.name === e.name) {
     if (e.type === 'down' && e.button === 0) capturedLayers.add(e.name);
     const prevAct = p.act, prevMode = p.mode, prevNext = p.next;
-    p.mouseEvent(e);
+    withScreen(p.scr, () => p.mouseEvent(e));
     if (released && pets.length !== count()) herd();
     // 性能优化：鼠标日常滑动触发的 near 事件不盲目重置主循环定时器，仅在状态/视线帧变化或需近身避让时才重绘或唤醒
     if (e.type === 'near' && !p.grab && p.mode === prevMode && p.act === prevAct && p.next === prevNext) {
@@ -7093,7 +8939,7 @@ desk.on('act', ({ act: a, text }) => {
   if (a.startsWith('q:')) {
     const k = a.slice(2);
     let zone = 'free';
-    if (k === 'floor_top' || k === 'dodge') setOpt(k, text === '1' ? '1' : '0');
+    if (k === 'floor_top' || k === 'dodge' || k === 'sfx' || k === 'music_dance' || k === 'multiscreen') setOpt(k, text === '1' ? '1' : '0');
     else if (k === 'count') {
       const n = Math.round(Number(text));
       if (!(n >= 1 && n <= 5)) return;
@@ -7126,7 +8972,8 @@ desk.on('act', ({ act: a, text }) => {
         setOpt(k, choice[0]);
       }
     }
-    if (fxMode() === 'off') clearAllFx();
+    if (fxMode() === 'off') clearAllFx(onsenActive && !!onsenPool);
+    if (k === 'music_dance') syncSpectrum();
     if (k !== 'hat') settlePets(zone);
     wake();
     refreshMenu();
@@ -7166,6 +9013,7 @@ desk.on('act', ({ act: a, text }) => {
     picked?.send(dest);
   }
   if (a.startsWith('all:')) {
+    if (onsenActive) stopOnsenMode(false);
     const dest = a.slice(4);
     if (PIN_ZONES.includes(dest) && dest !== 'free') {
       rememberPin(dest);
@@ -7180,15 +9028,20 @@ desk.on('act', ({ act: a, text }) => {
   if (a === 'feed') {
     fed += pets.length;
     desk.storage.set('fed', fed);
+    playSfx('chirp', 0.22);
     for (const p of pets) p.eat();
   }
   if (a === 'throw') {
     const o = spawnOrange();
     if (o) {
+      playSfx('pop', 0.22);
       const chased = assignOranges(true);
       if (!chased) pets[0]?.say(L('橘子掉下来啦', 'Orange incoming!'));
     }
   }
+  if (a === 'juggle') { startJuggleChallenge(); return; }
+  if (a === 'onsen') { toggleOnsenMode(); return; }
+  if (a === 'gather') { gatherPets(); return; }
   if (a === 'stack') stackAll();
   if (a === 'call_plane' && !requestPlaneAirdrop(true)) return;
   if (a === 'settings') { desk.open(space?.hz ? ':settings:capybara' : ':settings'); return; }
@@ -7203,6 +9056,9 @@ function isDefaultSnapshot(values) {
   const defaults = { count: '2', size: '112', pin: 'free', floor_top: '1', onbar: '1', onwin: '1',
     dodge: '1', fx: 'glass', fps: 'auto', talk: '1', creative: '1' };
   return (values.hat === undefined || values.hat === 'none')
+    && (values.sfx === undefined || String(values.sfx) === '1')
+    && (values.music_dance === undefined || String(values.music_dance) === '1')
+    && (values.multiscreen === undefined || String(values.multiscreen) === '1')
     && Object.entries(defaults).every(([k, v]) => String(values[k]) === v)
     && ((String(values.lively) === '1' && values.physics === 'soft')
       || (typeof desk.set !== 'function' && String(values.lively) === '2.5' && values.physics === 'bouncy'));
@@ -7238,12 +9094,15 @@ desk.on('set', (changed = {}) => {
   if (dirty) desk.storage.set('quick', quick);
   const pinned = pinZone();
   if (pinned !== 'free' && pinned !== prevPinned) rememberPin(pinned);
-  if (fxMode() === 'off') clearAllFx();
+  if (fxMode() === 'off') clearAllFx(onsenActive && !!onsenPool);
   if (!on('creative')) {
     if (formation && !formation.manual) formation = null;
     for (const toy of toys) if (toy.grab) endLure(toy);
     stackPreview(null);
+    if (onsenActive) stopOnsenMode(false);
+    if (challengeActive) finishJuggleChallenge('off');
   }
+  syncSpectrum();
   const grew = count() > pets.length && space != null;
   herd(grew);
   const radius = orangeRadius();
@@ -7279,13 +9138,15 @@ function panel() {
   const actions = [
     { tag: 'button', text: L('扔橘子', 'Toss'), act: 'throw', check: true },
     { tag: 'button', text: L('开饭', 'Feed'), act: 'feed' },
-    { tag: 'button', text: L('回顶栏', 'To bar'), act: 'all:bar' },
+    { tag: 'button', text: L('颠球挑战', 'Juggle'), act: 'juggle', check: challengeActive },
+    { tag: 'button', text: onsenActive ? L('结束泡汤', 'End bath') : L('温泉泡汤', 'Onsen'), act: 'onsen', check: onsenActive },
   ];
-  if (pets.length >= 2) actions.splice(2, 0, { tag: 'button', text: L('叠罗汉', 'Stack'), act: 'stack' });
+  if (pets.length >= 2) actions.push({ tag: 'button', text: L('叠罗汉', 'Stack'), act: 'stack' });
+  actions.push({ tag: 'button', text: L('召集', 'Summon'), act: 'gather' });
   if (paperPlaneOnline) actions.push({ tag: 'button', text: L('呼叫空投', 'Call airdrop'), act: 'call_plane' });
   desk.panel([
     { tag: 'canvas', size: 122, w: 276, act: 'hat_cycle', draw: preview },
-    { tag: 'row', text: L('吃过的橘子', 'Oranges eaten'), right: `${fed}`, sub: L(`当前动画：${hzNote}`, `Animation: ${hzNote}`), icon: 'E734' },
+    { tag: 'row', text: L('吃橘子 / 颠球最高', 'Oranges / Best juggle'), right: `${fed} / ${bestJuggle}`, sub: L(`当前动画：${hzNote}`, `Animation: ${hzNote}`), icon: 'E734' },
     ...actions,
     { tag: 'title', text: L('叫它们去', 'Send them to') },
     ...Object.entries(NAMES).map(([k, text]) => ({ tag: 'cell', text, act: `all:${k}`, check: pinned === k })),
@@ -7302,6 +9163,9 @@ function panel() {
     { tag: 'select', text: L('养几只', 'Capybaras'), options: ['1', '2', '3', '4', '5'], value: String(count()), act: 'q:count' },
     ...(pinned === 'free' ? [{ tag: 'switch', text: L('有窗口时留在底部', 'Stay over apps'), check: on('floor_top'), act: 'q:floor_top' }] : []),
     { tag: 'switch', text: L('鼠标停留自动让开', 'Dodge idle cursor'), check: on('dodge'), act: 'q:dodge' },
+    { tag: 'switch', text: L('听歌踩点律动', 'Groove to music'), check: on('music_dance'), act: 'q:music_dance' },
+    { tag: 'switch', text: L('互动音效', 'Sound effects'), check: on('sfx'), act: 'q:sfx' },
+    ...(screenList.length > 1 ? [{ tag: 'switch', text: L('多显示器自由串门', 'Multi-monitor roam'), check: on('multiscreen'), act: 'q:multiscreen' }] : []),
     { tag: 'select', text: L('物理手感', 'Physics'), options: PHYS_LABELS.map(([, t]) => t), value: physVal, act: 'q:physics' },
     { tag: 'select', text: L('特效风格', 'Effects'), options: FX_LABELS.map(([, t]) => t), value: fxVal, act: 'q:fx' },
     { tag: 'select', text: L('头顶装扮', 'Headwear'), options: HAT_LABELS.map(([, t]) => t), value: hatVal, act: 'q:hat' },
@@ -7319,12 +9183,17 @@ function refreshMenu() {
   const zoneKeys = Object.keys(NAMES);
   const zoneIdx = zoneKeys.indexOf(pinned !== 'free' ? pinned : curZone);
   const nextZone = zoneKeys[(zoneIdx + 1) % zoneKeys.length];
+  const hasCommands = typeof desk.commands?.register === 'function';
   desk.menu([
-    { text: L('扔一颗橘子', 'Toss an orange'), act: 'throw' },
+    ...(hasCommands ? [] : [
+      { text: L('扔一颗橘子', 'Toss an orange'), act: 'throw' },
+      { text: L('橘子颠球挑战', 'Orange juggle challenge'), act: 'juggle' },
+      { text: onsenActive ? L('结束温泉泡汤', 'End onsen bath') : L('开启温泉泡汤', 'Start onsen bath'), act: 'onsen' },
+      { text: L('召集到身边', 'Summon here'), act: 'gather' },
+    ]),
     ...(paperPlaneOnline ? [{ text: L('呼叫纸飞机空投', 'Request a paper plane airdrop'), act: 'call_plane' }] : []),
     { text: L('直接开饭', 'Feed oranges'), act: 'feed' },
     { text: L('叠罗汉', 'Stack up'), act: 'stack' },
-    { text: L('全部回顶栏', 'All to top bar'), act: 'all:bar' },
     { text: L('去睡觉', 'Take a nap'), act: 'nap' },
     { sep: true },
     {
@@ -7358,22 +9227,65 @@ desk.bar({ icon: 'E99A', text: '' });
 refreshMenu();
 herd();
 panel();
+initApi12Features();
 if (canPeer) {
   desk.on('peer', receivePlane);
   sendPlane({ t: 'capy_ack' });
 }
 
-desk.on('space', s => {
-  if (!s || !Number.isFinite(s.w) || !Number.isFinite(s.h) || s.w <= 0 || s.h <= 0) return;
-  // 在布局入口排除无效坐标，避免污染运动状态及由它派生的气泡、橘子和特效。
-  s = {
-    ...s,
-    hz: Number.isFinite(s.hz) && s.hz > 0 ? s.hz : undefined,
-    bar: validRect(s.bar) ? { ...s.bar, items: (s.bar.items ?? []).filter(i => Number.isFinite(i?.x) && Number.isFinite(i.w)) } : null,
-    dock: validRect(s.dock) ? s.dock : null,
-    island: validRect(s.island) ? s.island : null,
-    windows: (s.windows ?? []).filter(validRect),
+function sanitizeScreen(sc) {
+  if (!sc || !Number.isFinite(sc.w) || !Number.isFinite(sc.h) || sc.w <= 0 || sc.h <= 0) return null;
+  const dock = validRect(sc.dock)
+    ? {
+        ...sc.dock,
+        items: Array.isArray(sc.dock.items) ? sc.dock.items.filter(validRect) : undefined,
+        plate: validRect(sc.dock.plate) ? sc.dock.plate : undefined,
+      }
+    : null;
+  const bar = validRect(sc.bar)
+    ? {
+        ...sc.bar,
+        items: (sc.bar.items ?? []).filter(i => Number.isFinite(i?.x) && Number.isFinite(i.w)),
+        parts: Array.isArray(sc.bar.parts) ? sc.bar.parts.filter(validRect) : undefined,
+      }
+    : null;
+  const clean = {
+    ...sc,
+    hz: Number.isFinite(sc.hz) && sc.hz > 0 ? sc.hz : undefined,
+    bar,
+    dock,
+    island: validRect(sc.island) ? sc.island : null,
+    windows: (sc.windows ?? []).filter(validRect),
   };
+  clean._boxes = layoutBoxes(clean);
+  return clean;
+}
+
+desk.on('space', s => {
+  const cleanHome = sanitizeScreen(s);
+  if (!cleanHome) return;
+  const rawScreens = Array.isArray(s.screens) ? s.screens : [];
+  const nextList = [];
+  const nextMap = new Map();
+  let nextHomeId = '';
+  for (const rs of rawScreens) {
+    const cs = sanitizeScreen(rs);
+    if (!cs) continue;
+    if (cs.home) nextHomeId = cs.id || '';
+    nextList.push(cs);
+    if (cs.id) nextMap.set(cs.id, cs);
+  }
+  homeScreenId = nextHomeId;
+  screenList = nextList.length ? nextList : [cleanHome];
+  screensById = nextMap;
+  // 记忆各屏底部 Dock 区间，用于自动隐藏 Dock 时温泉提前避开正中央触发区
+  for (const sc of screenList) {
+    if (sc.dock?.pos === 0 && sc._boxes?.dockBox) {
+      const db = sc._boxes.dockBox;
+      lastDockByScr.set(normScr(sc.id), { l: db.l, r: db.r, y: db.t });
+    }
+  }
+  s = cleanHome;
   const first = !space;
   const hadDock = !!space?.dock;
   const wasIdle = !!space?.idle;
@@ -7381,9 +9293,28 @@ desk.on('space', s => {
   const hzChanged = space?.hz !== s.hz;
   space = s;
   spaceSeq++;
-  spaceBoxes = layoutBoxes(s);
+  spaceBoxes = s._boxes;
   spotsCache.clear();
   now = time();
+  // 若副屏拔掉或进入全屏，把副屏上的水豚/橘子平安迁回主屏
+  if (!first) {
+    for (const p of pets) {
+      if (p.scr && (!screensById.has(p.scr) || screenOf(p.scr).full)) {
+        p.scr = '';
+        p.x = clamp(p.x, p.half + 12, Math.max(p.half + 12, s.w - p.half - 12));
+        p.y = clamp(p.y, barBottom(s) + p.headH + 8, floorY(s));
+        p.places = spots(s, p.fullK);
+        p.settle();
+      }
+    }
+    for (const o of toys) {
+      if (o.scr && (!screensById.has(o.scr) || screenOf(o.scr).full)) {
+        o.scr = '';
+        o.x = clamp(o.x, o.r + 12, Math.max(o.r + 12, s.w - o.r - 12));
+        o.y = clamp(o.y, barBottom(s) + o.r + 8, floorY(s) - o.r);
+      }
+    }
+  }
   // 自动隐藏 Dock 突然升起：仅在自由或固定 Dock 模式把底部水豚像蹦床一样弹空翻直上 Dock 顶板（固定底部时绝不误拽上 Dock）
   const pinnedNow = pinZone();
   const dockPopped = !first && !powerChanged && !hadDock && !!s.dock && s.dock.pos === 0 && !s.full && !s.saver && !s.idle && playfulPhysics()
@@ -7391,7 +9322,8 @@ desk.on('space', s => {
   const poppedPets = new Set();
   if (dockPopped) {
     for (const p of pets) {
-      if (p.at !== 'floor' || (p.mode !== 'rest' && p.mode !== 'walk') || p.grab || p.stackHost) continue;
+      if (p.inOnsen && onsenActive && onsenPool && onsenPool.at === 'floor' && sameScr(p, onsenPool)) continue;
+      if (p.scr || p.at !== 'floor' || (p.mode !== 'rest' && p.mode !== 'walk') || p.grab || p.stackHost) continue;
       if (p.x < s.dock.x - p.half || p.x > s.dock.x + s.dock.w + p.half) continue;
       p.places = spots(s, p.fullK);
       const dockSpot = p.places.find(q => q.at === 'dock' && inside(q, clamp(p.x, q.l, q.r)));
@@ -7404,16 +9336,18 @@ desk.on('space', s => {
         const from = { x: p.x, y: p.y }, to = { x: toX, y: dockSpot.y };
         p.trip = { from, to, h: 64, p: dockSpot, k: p.k, t: now, dur: 0.46, backflip: -p.face };
         Object.assign(p, { mode: 'hop', act: 'hop', since: now, back: false, plan: [], then: null, next: 0 });
-        spawnFx('slam', p.x, p.y, { hard: false });
+        spawnFx('slam', p.x, p.y, { hard: false, scr: p.scr });
         p.say(pickLine('dock_pop', [L('哇！地板弹起来啦！', 'Whoa! Floor popped up!'), L('免费蹦床直达 Dock！', 'Free trampoline up to Dock!')]), 1.6, 'happy');
       }
     }
   }
   for (const p of pets) {
     if (poppedPets.has(p)) continue;
-    const m = p.mode, t = p.trip;
-    p.settle();
-    if (p.mode !== m || p.trip !== t || first || powerChanged) p.next = 0;
+    withScreen(p.scr, () => {
+      const m = p.mode, t = p.trip;
+      p.settle();
+      if (p.mode !== m || p.trip !== t || first || powerChanged) p.next = 0;
+    });
   }
   // 暂离归来（idle: true -> false）：睡成一排的水豚陆续伸懒腰抖毛迎客
   if (wasIdle && !s.idle && !s.full && !s.saver && on('creative')) {
@@ -7424,10 +9358,13 @@ desk.on('space', s => {
       p.next = 0;
       if (!greeted) {
         greeted = true;
+        playSfx('chirp', 0.22);
         p.say(pickLine('welcome_back', [L('回来啦！伸个懒腰继续陪你～', 'Welcome back! Big stretch~'), L('睡饱啦，喝口水歇会儿吧', 'Good nap! Grab some water~')]), 2.6, 'happy');
       }
     }
   }
+  if (onsenActive && !s.full) syncOnsenLayout();
+  if (powerChanged) syncSpectrum();
   if (first) pets[0]?.say(L('来了', "I'm here"));
   if (first || hzChanged || powerChanged) panel();
   loop();

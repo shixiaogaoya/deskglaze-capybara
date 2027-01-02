@@ -19,6 +19,12 @@ const FILES = [
   'capy2c.png',
   'orange.png',
   'glove.png',
+  'onsen.png',
+  'sfx_boop.wav',
+  'sfx_pop.wav',
+  'sfx_chirp.wav',
+  'sfx_splash.wav',
+  'sfx_chime.wav',
   'LICENSE.txt',
 ];
 const PICS = ['icon.png', 'preview.jpg', 'preview.png'];
@@ -29,7 +35,7 @@ const files = FILES.flatMap(name => {
   const p = path.join(root, name === 'LICENSE.txt' ? 'LICENSE' : name);
   if (!fs.existsSync(p) || !fs.lstatSync(p).isFile()) { errs.push(`没有 ${name}`); return []; }
   bad(!/^(?!\.)[A-Za-z0-9_.-]{1,64}(?<!\.)$/.test(name), `${name}：文件名只能用字母、数字、-、_ 和 .`);
-  bad(!/\.(ini|js|ps1|py|lua|txt|json|md|svg|png|jpg|ico|zip)$/i.test(name), `${name}：不支持这种文件`);
+  bad(!/\.(ini|js|ps1|py|lua|txt|json|md|svg|png|jpg|html|css|ico|zip|wav|mp3|ogg)$/i.test(name), `${name}：不支持这种文件`);
   const data = fs.readFileSync(p);
   return [{ name, data }];
 }).sort((a, b) => a.name < b.name ? -1 : 1);
